@@ -1,0 +1,40 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"os/signal"
+	"syscall"
+
+	"github.com/zth/p2peer/apps/homenode/internal/agent"
+	"github.com/zth/p2peer/apps/homenode/internal/config"
+	"github.com/zth/p2peer/apps/homenode/internal/control"
+)
+
+func main() {
+	configPath := flag.String("config", "./configs/home-node.dev.yaml", "config file")
+	flag.Parse()
+
+	cfg, err := config.LoadHomeNodeConfigFile(*configPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	client := control.NewClient(cfg.ControlPlane.BaseURL, nil)
+	nodeAgent := agent.New(
+		cfg.Node.ID,
+		cfg.Node.Name,
+		cfg.Node.Runtime,
+		cfg.Media.Root,
+		client,
+	)
+
+	log.Printf("home node %s starting against %s", cfg.Node.ID, cfg.ControlPlane.BaseURL)
+	if err := nodeAgent.Run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
