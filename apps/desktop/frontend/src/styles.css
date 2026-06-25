@@ -71,6 +71,17 @@ input {
   gap: 16px;
 }
 
+.workspace,
+.media-grid {
+  display: grid;
+  gap: 16px;
+}
+
+.media-grid {
+  grid-template-columns: minmax(280px, 340px) minmax(0, 1fr);
+  align-items: start;
+}
+
 .field {
   display: grid;
   gap: 8px;
@@ -135,7 +146,9 @@ input {
 }
 
 .node-card,
-.status-box {
+.status-box,
+.media-card,
+.player-pane {
   display: flex;
   justify-content: space-between;
   gap: 16px;
@@ -150,8 +163,52 @@ input {
 }
 
 .node-card p,
-.status-box p {
+.status-box p,
+.media-card p,
+.player-pane p {
   margin: 4px 0 0;
+}
+
+.media-list {
+  display: grid;
+  gap: 12px;
+}
+
+.media-card {
+  align-items: center;
+}
+
+.media-card-active {
+  border-color: rgba(96, 165, 250, 0.7);
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.25);
+}
+
+.media-card h3,
+.player-pane h2 {
+  margin: 12px 0 0;
+}
+
+.player-pane {
+  display: grid;
+}
+
+.player-placeholder {
+  min-height: 240px;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  border-radius: 16px;
+  border: 1px dashed rgba(148, 163, 184, 0.3);
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.45);
+  text-align: center;
+}
+
+.player-video {
+  width: 100%;
+  min-height: 240px;
+  border-radius: 16px;
+  background: #000;
 }
 
 .error {
@@ -162,7 +219,12 @@ input {
 @media (max-width: 720px) {
   .panel-header,
   .node-card,
-  .status-box {
+  .status-box,
+  .media-card {
     flex-direction: column;
+  }
+
+  .media-grid {
+    grid-template-columns: 1fr;
   }
 }

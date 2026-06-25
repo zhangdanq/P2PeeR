@@ -15,6 +15,18 @@ export type ConnectResult = {
   message: string;
 };
 
+export type MediaDelivery = "direct" | "relay";
+
+export type MediaItem = {
+  id: string;
+  name: string;
+  kind: "video" | "audio";
+  durationLabel: string;
+  delivery: MediaDelivery;
+  bitrateKbps: number;
+  streamUrl: string | null;
+};
+
 type WailsApp = {
   Login?: (username: string, password: string) => Promise<LoginResult>;
   Nodes?: () => Promise<Node[]>;
