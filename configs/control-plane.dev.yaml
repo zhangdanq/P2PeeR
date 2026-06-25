@@ -1,0 +1,4 @@
+http:
+  addr: ":18080"
+jwt:
+  secret: "dev-secret"
