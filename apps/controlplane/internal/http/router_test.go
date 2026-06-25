@@ -10,6 +10,8 @@ import (
 
 	"github.com/zth/p2peer/apps/controlplane/internal/auth"
 	"github.com/zth/p2peer/apps/controlplane/internal/nodes"
+	"github.com/zth/p2peer/apps/controlplane/internal/session"
+	"github.com/zth/p2peer/apps/controlplane/internal/signaling"
 )
 
 func TestRouter_Health(t *testing.T) {
@@ -103,9 +105,25 @@ func TestRouter_NodeHeartbeatAndList(t *testing.T) {
 	}
 }
 
+func TestRouter_SignalRouteRequiresPeerIdentifier(t *testing.T) {
+	router := newTestRouter()
+	req := httptest.NewRequest(http.MethodGet, "/v1/signal", nil)
+	rec := httptest.NewRecorder()
+
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+}
+
 func newTestRouter() http.Handler {
+	hub := signaling.NewHub()
+	broker := session.NewBroker("dev-secret")
+
 	return NewRouter(
 		auth.Handler{Service: auth.NewService("dev-secret")},
 		nodes.Handler{Service: nodes.NewService(2 * time.Minute)},
+		signaling.Handler{Hub: hub, Broker: broker},
 	)
 }

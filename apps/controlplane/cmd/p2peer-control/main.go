@@ -10,6 +10,8 @@ import (
 	cfgpkg "github.com/zth/p2peer/apps/controlplane/internal/config"
 	httppkg "github.com/zth/p2peer/apps/controlplane/internal/http"
 	"github.com/zth/p2peer/apps/controlplane/internal/nodes"
+	"github.com/zth/p2peer/apps/controlplane/internal/session"
+	"github.com/zth/p2peer/apps/controlplane/internal/signaling"
 )
 
 func main() {
@@ -23,9 +25,12 @@ func main() {
 
 	authService := auth.NewService(cfg.JWT.Secret)
 	nodeService := nodes.NewService(2 * time.Minute)
+	sessionBroker := session.NewBroker(cfg.JWT.Secret)
+	signalingHub := signaling.NewHub()
 	router := httppkg.NewRouter(
 		auth.Handler{Service: authService},
 		nodes.Handler{Service: nodeService},
+		signaling.Handler{Hub: signalingHub, Broker: sessionBroker},
 	)
 
 	log.Printf("control plane listening on %s", cfg.HTTP.Addr)
