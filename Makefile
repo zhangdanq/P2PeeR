@@ -1,7 +1,10 @@
-.PHONY: test controlplane homenode desktop
+.PHONY: test smoke controlplane homenode desktop
 
 test:
 	go test ./...
+
+smoke:
+	go test ./tests/e2e -count=1 -v
 
 controlplane:
 	go run ./apps/controlplane/cmd/p2peer-control -config ./configs/control-plane.dev.yaml
