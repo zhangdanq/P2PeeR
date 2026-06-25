@@ -6,12 +6,14 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zth/p2peer/apps/controlplane/internal/auth"
+	"github.com/zth/p2peer/apps/controlplane/internal/nodes"
 )
 
 func TestRouter_Health(t *testing.T) {
-	router := NewRouter(auth.Handler{Service: auth.NewService("dev-secret")})
+	router := newTestRouter()
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
 
@@ -26,7 +28,7 @@ func TestRouter_Health(t *testing.T) {
 }
 
 func TestRouter_RegisterAndLogin(t *testing.T) {
-	router := NewRouter(auth.Handler{Service: auth.NewService("dev-secret")})
+	router := newTestRouter()
 
 	registerReq := httptest.NewRequest(
 		http.MethodPost,
@@ -61,4 +63,49 @@ func TestRouter_RegisterAndLogin(t *testing.T) {
 	if resp.AccessToken == "" {
 		t.Fatal("expected non-empty access token")
 	}
+}
+
+func TestRouter_NodeHeartbeatAndList(t *testing.T) {
+	router := newTestRouter()
+
+	heartbeatReq := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/nodes/heartbeat",
+		strings.NewReader(`{"id":"node-1","name":"home-node","runtime":"wsl"}`),
+	)
+	heartbeatRec := httptest.NewRecorder()
+	router.ServeHTTP(heartbeatRec, heartbeatReq)
+
+	if heartbeatRec.Code != http.StatusAccepted {
+		t.Fatalf("heartbeat status = %d, body = %q", heartbeatRec.Code, heartbeatRec.Body.String())
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/v1/nodes", nil)
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, listReq)
+
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list status = %d, body = %q", listRec.Code, listRec.Body.String())
+	}
+
+	var resp []nodes.Node
+	if err := json.NewDecoder(listRec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode nodes response: %v", err)
+	}
+	if len(resp) != 1 {
+		t.Fatalf("len(nodes) = %d", len(resp))
+	}
+	if resp[0].ID != "node-1" {
+		t.Fatalf("node id = %s", resp[0].ID)
+	}
+	if resp[0].Status != nodes.StatusOnline {
+		t.Fatalf("status = %s", resp[0].Status)
+	}
+}
+
+func newTestRouter() http.Handler {
+	return NewRouter(
+		auth.Handler{Service: auth.NewService("dev-secret")},
+		nodes.Handler{Service: nodes.NewService(2 * time.Minute)},
+	)
 }
