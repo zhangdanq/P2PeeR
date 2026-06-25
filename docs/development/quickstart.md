@@ -22,12 +22,12 @@
 
 ## 验证闭环
 
-1. 运行全量单元测试：`make test`
+1. 运行全量 Go 测试：`make test`
 2. 运行端到端冒烟测试：`make smoke`
 3. 登录桌面端，确认节点在线并可看到媒体目录
 
 ## 常见问题
 
-- `make smoke` 失败：确认本机可以执行 `go run`，并且 `127.0.0.1` 未被本地安全软件拦截
+- `make smoke` 失败：确认本机可以执行 `go build`，并且 `127.0.0.1` 未被本地安全软件拦截
 - `make desktop` 失败：确认已经安装 `wails` CLI，并完成对应平台依赖配置
 - 家庭节点未上线：检查 `configs/home-node.dev.yaml` 中的 `control_plane.base_url` 是否指向控制面地址
