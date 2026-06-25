@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 
+	"github.com/zth/p2peer/apps/controlplane/internal/auth"
 	cfgpkg "github.com/zth/p2peer/apps/controlplane/internal/config"
 	httppkg "github.com/zth/p2peer/apps/controlplane/internal/http"
 )
@@ -18,6 +19,9 @@ func main() {
 		log.Fatal(err)
 	}
 
+	authService := auth.NewService(cfg.JWT.Secret)
+	router := httppkg.NewRouter(auth.Handler{Service: authService})
+
 	log.Printf("control plane listening on %s", cfg.HTTP.Addr)
-	log.Fatal(http.ListenAndServe(cfg.HTTP.Addr, httppkg.NewRouter()))
+	log.Fatal(http.ListenAndServe(cfg.HTTP.Addr, router))
 }

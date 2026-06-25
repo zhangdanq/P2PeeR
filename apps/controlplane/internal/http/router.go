@@ -6,10 +6,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/zth/p2peer/apps/controlplane/internal/auth"
 	"github.com/zth/p2peer/apps/controlplane/internal/obs"
 )
 
-func NewRouter() http.Handler {
+func NewRouter(authHandler auth.Handler) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
@@ -18,5 +19,7 @@ func NewRouter() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	r.Post("/v1/auth/register", authHandler.Register)
+	r.Post("/v1/auth/login", authHandler.Login)
 	return r
 }
