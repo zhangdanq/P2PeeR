@@ -4,7 +4,7 @@ import { LoginForm } from "./components/LoginForm";
 import { MediaList } from "./components/MediaList";
 import { NodeList } from "./components/NodeList";
 import { PlayerPane } from "./components/PlayerPane";
-import { connectNode, login, nodes, type ConnectResult, type MediaItem, type Node } from "./lib/api";
+import { connectNode, login, nodes, type CatalogItem, type ConnectResult, type ConnectionState, type Node } from "./lib/api";
 
 function formatError(error: unknown): string {
   if (error instanceof Error) {
@@ -13,36 +13,19 @@ function formatError(error: unknown): string {
   return "发生未知错误";
 }
 
-function buildMediaItems(node: Node): MediaItem[] {
-  return [
-    {
-      id: `${node.id}-intro`,
-      name: `${node.name} 节点介绍片`,
-      kind: "video",
-      durationLabel: "02:14",
-      delivery: "direct",
-      bitrateKbps: 768,
-      streamUrl: null,
-    },
-    {
-      id: `${node.id}-preview`,
-      name: `${node.name} 低码率预览`,
-      kind: "video",
-      durationLabel: "00:45",
-      delivery: "relay",
-      bitrateKbps: 384,
-      streamUrl: null,
-    },
-    {
-      id: `${node.id}-audio`,
-      name: `${node.name} 背景音乐采样`,
-      kind: "audio",
-      durationLabel: "03:08",
-      delivery: "direct",
-      bitrateKbps: 256,
-      streamUrl: null,
-    },
-  ];
+function formatConnectionState(state: ConnectionState): string {
+  const labels: Record<ConnectionState, string> = {
+    idle: "空闲",
+    signaling: "信令连接中",
+    offering: "正在发送 Offer",
+    awaiting_answer: "等待 Answer",
+    connecting: "P2P 连接建立中",
+    connected: "基础会话已连接",
+    catalog_loading: "目录加载中",
+    catalog_ready: "目录已就绪",
+    failed: "连接失败",
+  };
+  return labels[state];
 }
 
 export default function App() {
@@ -53,9 +36,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [connectResult, setConnectResult] = useState<ConnectResult | null>(null);
   const [activeNode, setActiveNode] = useState<Node | null>(null);
-  const [mediaItems, setMediaItems] = useState<MediaItem[]>([]);
+  const [mediaItems, setMediaItems] = useState<CatalogItem[]>([]);
   const [selectedMediaID, setSelectedMediaID] = useState("");
-  const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [playbackStatus, setPlaybackStatus] = useState("请先选择节点并建立基础连接。");
 
   useEffect(() => {
@@ -75,11 +57,11 @@ export default function App() {
     if (connectResult == null) {
       return "尚未发起节点连接";
     }
-    return `${connectResult.node_id}：${connectResult.message}`;
+    return `${connectResult.node_id}：${formatConnectionState(connectResult.status)}；${connectResult.message}`;
   }, [connectResult]);
 
   const selectedMedia = useMemo(
-    () => mediaItems.find((item) => item.id === selectedMediaID) ?? null,
+    () => mediaItems.find((item) => item.media_id === selectedMediaID) ?? null,
     [mediaItems, selectedMediaID],
   );
 
@@ -90,7 +72,6 @@ export default function App() {
     setActiveNode(null);
     setMediaItems([]);
     setSelectedMediaID("");
-    setStreamUrl(null);
     setPlaybackStatus("请先选择节点并建立基础连接。");
     try {
       const result = await login(username, password);
@@ -108,19 +89,22 @@ export default function App() {
 
   async function handleConnect(nodeId: string) {
     setError("");
+    setConnectResult(null);
+    setMediaItems([]);
+    setSelectedMediaID("");
+    setPlaybackStatus("正在建立真实基础连接并拉取目录...");
     try {
       const result = await connectNode(nodeId);
       const nextNode = items.find((item) => item.id === nodeId) ?? null;
-      const nextMediaItems = nextNode ? buildMediaItems(nextNode) : [];
+      const nextMediaItems = result.catalog_items;
       setConnectResult(result);
       setActiveNode(nextNode);
       setMediaItems(nextMediaItems);
       setSelectedMediaID("");
-      setStreamUrl(null);
       setPlaybackStatus(
         nextMediaItems.length === 0
-          ? "基础连接已建立，但当前节点没有可展示的媒体目录。"
-          : "基础连接已建立，请选择媒体创建播放子会话。",
+          ? "真实目录已返回，但当前节点没有可播放媒体。"
+          : "真实目录已就绪，请选择媒体进入下一步播放链路。",
       );
     } catch (err) {
       setError(formatError(err));
@@ -128,17 +112,16 @@ export default function App() {
   }
 
   function handlePlay(mediaID: string) {
-    const item = mediaItems.find((entry) => entry.id === mediaID);
+    const item = mediaItems.find((entry) => entry.media_id === mediaID);
     if (!item) {
       return;
     }
 
     setSelectedMediaID(mediaID);
-    setStreamUrl(item.streamUrl);
     setPlaybackStatus(
-      item.delivery === "relay"
-        ? `已为 ${item.name} 创建播放子会话，当前按受限 Relay 策略等待回源。`
-        : `已为 ${item.name} 创建播放子会话，优先等待直连流地址。`,
+      item.playable
+        ? `已选择 ${item.name}，真实目录已就绪，可进入下一步播放链路。`
+        : `${item.name} 当前不可播放，请检查节点端转码或传输能力。`,
     );
   }
 
@@ -165,7 +148,13 @@ export default function App() {
             </div>
             <div className="workspace">
               <div className="content">
-                <NodeList nodes={items} loading={loadingNodes} onConnect={handleConnect} />
+                <NodeList
+                  nodes={items}
+                  loading={loadingNodes}
+                  onConnect={handleConnect}
+                  activeNodeID={activeNode?.id ?? null}
+                  connectionState={connectResult?.status ?? null}
+                />
                 <div className="status-box">
                   <strong>连接状态</strong>
                   <p>{statusText}</p>
@@ -185,7 +174,7 @@ export default function App() {
                   item={selectedMedia}
                   node={activeNode}
                   statusText={playbackStatus}
-                  streamUrl={streamUrl}
+                  connectionState={connectResult?.status ?? null}
                 />
               </div>
             </div>

@@ -3,14 +3,16 @@ package app
 import (
 	"context"
 	"testing"
+
+	"github.com/zth/p2peer/apps/shared/protocol"
 )
 
 type fakeControlPlane struct {
-	nodes                []Node
-	lastConnectNodeID    string
-	loginCalls           int
-	nodesCalls           int
-	connectNodeCalls     int
+	nodes             []Node
+	lastConnectNodeID string
+	loginCalls        int
+	nodesCalls        int
+	connectNodeCalls  int
 }
 
 func (f *fakeControlPlane) Login(_ context.Context, username, password string) (string, error) {
@@ -40,6 +42,28 @@ func (f *fakeControlPlane) ConnectNode(_ context.Context, token, nodeID string) 
 		Status:  "pending",
 		Message: "placeholder signaling offer sent",
 	}, nil
+}
+
+type fakeWebRTCSession struct {
+	startResult  *ConnectResult
+	catalogItems []protocol.CatalogItem
+	state        string
+	startNodeID  string
+	requestPath  string
+}
+
+func (f *fakeWebRTCSession) StartSession(_ context.Context, _ string, nodeID string) (*ConnectResult, error) {
+	f.startNodeID = nodeID
+	return f.startResult, nil
+}
+
+func (f *fakeWebRTCSession) RequestCatalog(_ context.Context, path string) ([]protocol.CatalogItem, error) {
+	f.requestPath = path
+	return f.catalogItems, nil
+}
+
+func (f *fakeWebRTCSession) State() string {
+	return f.state
 }
 
 func TestApp_LoginThenLoadNodes(t *testing.T) {
@@ -74,17 +98,30 @@ func TestApp_LoginThenLoadNodes(t *testing.T) {
 	}
 }
 
-func TestApp_ConnectNodeTriggersPlaceholderCall(t *testing.T) {
+func TestApp_ConnectNodeLoadsRealCatalogAfterSessionStarts(t *testing.T) {
 	client := &fakeControlPlane{}
-	signalConn := &fakeSignalConn{}
+	session := &fakeWebRTCSession{
+		startResult: &ConnectResult{
+			NodeID:  "node-dev-001",
+			Status:  connectionStateAwaitingAnswer,
+			Message: "real webrtc offer sent; awaiting answer",
+		},
+		catalogItems: []protocol.CatalogItem{
+			{
+				MediaID:   "movie-001",
+				Name:      "movie.mp4",
+				Path:      "/movie.mp4",
+				Kind:      "video",
+				Container: "mp4",
+				Playable:  true,
+			},
+		},
+		state: connectionStateCatalogReady,
+	}
 	a := New(
 		client,
 		WithWebRTCFactory(func() WebRTCSessionStarter {
-			return NewWebRTCClient(
-				"desktop-1",
-				&fakeSignalOpener{conn: signalConn},
-				WithSessionIDGenerator(func(string) string { return "sess-app-1" }),
-			)
+			return session
 		}),
 	)
 
@@ -99,8 +136,20 @@ func TestApp_ConnectNodeTriggersPlaceholderCall(t *testing.T) {
 	if result.NodeID != "node-dev-001" {
 		t.Fatalf("node id = %s", result.NodeID)
 	}
-	if result.Status != connectionStateAwaitingAnswer {
+	if result.Status != connectionStateCatalogReady {
 		t.Fatalf("status = %s", result.Status)
+	}
+	if session.startNodeID != "node-dev-001" {
+		t.Fatalf("start node id = %s", session.startNodeID)
+	}
+	if session.requestPath != "/" {
+		t.Fatalf("request path = %s", session.requestPath)
+	}
+	if len(result.CatalogItems) != 1 {
+		t.Fatalf("len(result.CatalogItems) = %d", len(result.CatalogItems))
+	}
+	if result.CatalogItems[0].MediaID != "movie-001" {
+		t.Fatalf("media id = %s", result.CatalogItems[0].MediaID)
 	}
 	if client.lastConnectNodeID != "" {
 		t.Fatalf("expected legacy control-plane ConnectNode to stay unused, got %s", client.lastConnectNodeID)
@@ -108,13 +157,8 @@ func TestApp_ConnectNodeTriggersPlaceholderCall(t *testing.T) {
 	if client.connectNodeCalls != 0 {
 		t.Fatalf("connect calls = %d", client.connectNodeCalls)
 	}
-
-	writes := signalConn.Writes()
-	if len(writes) == 0 {
-		t.Fatal("expected real signaling offer to be written")
-	}
-	if _, ok := findSignalMessage(writes, "webrtc.offer"); !ok {
-		t.Fatalf("expected offer in signaling writes, got %#v", writes)
+	if result.Message == "" {
+		t.Fatal("expected catalog ready message")
 	}
 }
 

@@ -45,6 +45,8 @@ type sessionIDGenerator func(nodeID string) string
 
 type WebRTCSessionStarter interface {
 	StartSession(ctx context.Context, token, nodeID string) (*ConnectResult, error)
+	RequestCatalog(ctx context.Context, path string) ([]protocol.CatalogItem, error)
+	State() string
 }
 
 type WebRTCClientOption func(*WebRTCClient)

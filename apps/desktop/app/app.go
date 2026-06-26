@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/zth/p2peer/apps/shared/protocol"
 )
 
 const defaultPeerID = "desktop-app"
+const catalogRequestTimeout = 10 * time.Second
 
 var errUnauthenticated = errors.New("not logged in")
 
@@ -31,9 +33,10 @@ type LoginResult struct {
 }
 
 type ConnectResult struct {
-	NodeID  string `json:"node_id"`
-	Status  string `json:"status"`
-	Message string `json:"message"`
+	NodeID       string                 `json:"node_id"`
+	Status       string                 `json:"status"`
+	Message      string                 `json:"message"`
+	CatalogItems []protocol.CatalogItem `json:"catalog_items"`
 }
 
 type AppOption func(*App)
@@ -134,6 +137,18 @@ func (a *App) ConnectNode(nodeID string) (*ConnectResult, error) {
 	a.webrtc = sessionStarter
 	a.mu.Unlock()
 
+	requestCtx, cancel := context.WithTimeout(a.context(), catalogRequestTimeout)
+	defer cancel()
+
+	items, err := sessionStarter.RequestCatalog(requestCtx, "/")
+	if err != nil {
+		return nil, err
+	}
+
+	result.Status = sessionStarter.State()
+	result.CatalogItems = items
+	result.Message = buildCatalogReadyMessage(items)
+
 	return result, nil
 }
 
@@ -153,6 +168,13 @@ func (a *App) context() context.Context {
 		return a.ctx
 	}
 	return context.Background()
+}
+
+func buildCatalogReadyMessage(items []protocol.CatalogItem) string {
+	if len(items) == 0 {
+		return "真实目录已就绪，但当前节点没有可播放媒体。"
+	}
+	return fmt.Sprintf("真实目录已就绪，共返回 %d 项媒体。", len(items))
 }
 
 type HTTPControlPlaneClient struct {

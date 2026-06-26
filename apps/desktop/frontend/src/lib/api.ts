@@ -11,20 +11,38 @@ export type Node = {
 
 export type ConnectResult = {
   node_id: string;
-  status: string;
+  status: ConnectionState;
   message: string;
+  catalog_items: CatalogItem[];
 };
 
-export type MediaDelivery = "direct" | "relay";
+export type ConnectionState =
+  | "idle"
+  | "signaling"
+  | "offering"
+  | "awaiting_answer"
+  | "connecting"
+  | "connected"
+  | "catalog_loading"
+  | "catalog_ready"
+  | "failed";
 
-export type MediaItem = {
-  id: string;
+export type PlaybackProfile = {
+  requires_transcode: boolean;
+  preferred_delivery: string;
+  estimated_bitrate_kbps: number;
+};
+
+export type CatalogItem = {
+  media_id: string;
   name: string;
   kind: "video" | "audio";
-  durationLabel: string;
-  delivery: MediaDelivery;
-  bitrateKbps: number;
-  streamUrl: string | null;
+  path: string;
+  size_bytes: number;
+  container: string;
+  duration_sec: number;
+  playable: boolean;
+  playback_profile: PlaybackProfile;
 };
 
 type WailsApp = {
