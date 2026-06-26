@@ -22,6 +22,8 @@ const (
 	connectionStateAwaitingAnswer = "awaiting_answer"
 	connectionStateConnecting     = "connecting"
 	connectionStateConnected      = "connected"
+	connectionStateCatalogLoading = "catalog_loading"
+	connectionStateCatalogReady   = "catalog_ready"
 	connectionStateFailed         = "failed"
 
 	controlDataChannelLabel = "control"
@@ -73,9 +75,20 @@ type webrtcSession struct {
 	controlHelloOnce     sync.Once
 	controlHelloDone     chan struct{}
 
+	catalogOpenOnce sync.Once
+	catalogOpenDone chan struct{}
+	requestMu       sync.Mutex
+	requestSeq      int
+	requests        map[string]chan catalogResult
+
 	iceMu                 sync.Mutex
 	remoteDescriptionSet  bool
 	pendingRemoteICEQueue []pion.ICECandidateInit
+}
+
+type catalogResult struct {
+	items []protocol.CatalogItem
+	err   error
 }
 
 type signalMessage struct {
@@ -156,6 +169,7 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 		conn:             conn,
 		pc:               pc,
 		controlHelloDone: make(chan struct{}),
+		catalogOpenDone:  make(chan struct{}),
 	}
 
 	c.setState(connectionStateSignaling)
@@ -175,6 +189,7 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 		return nil, fmt.Errorf("create catalog data channel: %w", err)
 	}
 	session.catalogDC = catalogDC
+	c.bindCatalogDataChannel(session, catalogDC)
 
 	c.setState(connectionStateOffering)
 	offer, err := pc.CreateOffer(nil)
@@ -240,6 +255,56 @@ func (c *WebRTCClient) WaitForControlHello(ctx context.Context) error {
 		return ctx.Err()
 	case <-session.controlHelloDone:
 		return nil
+	}
+}
+
+func (c *WebRTCClient) RequestCatalog(ctx context.Context, path string) ([]protocol.CatalogItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	session := c.currentSession()
+	if session == nil {
+		return nil, errors.New("webrtc session is not ready")
+	}
+	if err := c.WaitForControlHello(ctx); err != nil {
+		return nil, fmt.Errorf("wait for control hello: %w", err)
+	}
+	if err := session.waitForCatalogOpen(ctx); err != nil {
+		return nil, fmt.Errorf("wait for catalog data channel: %w", err)
+	}
+
+	if strings.TrimSpace(path) == "" {
+		path = "/"
+	}
+
+	requestID, responseCh := session.registerCatalogRequest()
+	defer session.unregisterCatalogRequest(requestID)
+
+	raw, err := protocol.Encode(protocol.NewEnvelope(protocol.CatalogListRequestType, requestID, protocol.CatalogListRequestPayload{
+		Path:  path,
+		Limit: protocol.CatalogListDefaultLimit,
+	}))
+	if err != nil {
+		return nil, fmt.Errorf("encode catalog request: %w", err)
+	}
+
+	c.setState(connectionStateCatalogLoading)
+	if err := session.catalogDC.Send(raw); err != nil {
+		c.setState(connectionStateFailed)
+		return nil, fmt.Errorf("send catalog request: %w", err)
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-responseCh:
+		if result.err != nil {
+			c.setState(connectionStateFailed)
+			return nil, result.err
+		}
+		c.setState(connectionStateCatalogReady)
+		return result.items, nil
 	}
 }
 
@@ -351,6 +416,18 @@ func (c *WebRTCClient) bindControlDataChannel(session *webrtcSession, dc *pion.D
 	})
 }
 
+func (c *WebRTCClient) bindCatalogDataChannel(session *webrtcSession, dc *pion.DataChannel) {
+	dc.OnOpen(func() {
+		session.markCatalogOpen()
+	})
+
+	dc.OnMessage(func(msg pion.DataChannelMessage) {
+		if err := c.handleCatalogMessage(session, msg.Data); err != nil {
+			c.failSession(session)
+		}
+	})
+}
+
 func (c *WebRTCClient) sendControlHello(session *webrtcSession, dc *pion.DataChannel) error {
 	raw, err := protocol.Encode(protocol.NewEnvelope(protocol.ControlHelloType, "", protocol.ControlHelloPayload{
 		Role:            protocol.ControlRoleDesktop,
@@ -384,6 +461,32 @@ func (c *WebRTCClient) handleControlMessage(session *webrtcSession, raw []byte) 
 			return fmt.Errorf("control protocol version mismatch: remote=%d local=%d", payload.ProtocolVersion, protocol.ProtocolVersion)
 		}
 		session.markControlHelloReceived()
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (c *WebRTCClient) handleCatalogMessage(session *webrtcSession, raw []byte) error {
+	msg, err := protocol.Decode(raw)
+	if err != nil {
+		return fmt.Errorf("decode catalog message: %w", err)
+	}
+
+	switch msg.Type {
+	case protocol.CatalogListResponseType:
+		var payload protocol.CatalogListResponsePayload
+		if err := msg.DecodePayload(&payload); err != nil {
+			return fmt.Errorf("decode catalog response payload: %w", err)
+		}
+		session.completeCatalogRequest(msg.RequestID, catalogResult{items: payload.Items})
+		return nil
+	case protocol.CatalogErrorType:
+		if msg.Error != nil && strings.TrimSpace(msg.Error.Message) != "" {
+			session.completeCatalogRequest(msg.RequestID, catalogResult{err: errors.New(msg.Error.Message)})
+			return nil
+		}
+		session.completeCatalogRequest(msg.RequestID, catalogResult{err: errors.New("remote catalog error")})
 		return nil
 	default:
 		return nil
@@ -426,10 +529,16 @@ func (c *WebRTCClient) clearSession(target *webrtcSession) {
 		c.session = nil
 	}
 	c.mu.Unlock()
+	if target != nil {
+		target.abortCatalogRequests(errors.New("webrtc session closed"))
+	}
 }
 
 func (c *WebRTCClient) failSession(session *webrtcSession) {
 	c.setState(connectionStateFailed)
+	if session != nil {
+		session.abortCatalogRequests(errors.New("webrtc session failed"))
+	}
 	closeSession(session)
 }
 
@@ -503,6 +612,82 @@ func (s *webrtcSession) controlHelloCompleted() bool {
 	s.helloMu.Lock()
 	defer s.helloMu.Unlock()
 	return s.controlHelloSent && s.controlHelloReceived
+}
+
+func (s *webrtcSession) markCatalogOpen() {
+	s.catalogOpenOnce.Do(func() {
+		close(s.catalogOpenDone)
+	})
+}
+
+func (s *webrtcSession) waitForCatalogOpen(ctx context.Context) error {
+	select {
+	case <-s.catalogOpenDone:
+		return nil
+	default:
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.catalogOpenDone:
+		return nil
+	}
+}
+
+func (s *webrtcSession) registerCatalogRequest() (string, chan catalogResult) {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+
+	s.requestSeq++
+	requestID := fmt.Sprintf("catalog-%d", s.requestSeq)
+	if s.requests == nil {
+		s.requests = make(map[string]chan catalogResult)
+	}
+	responseCh := make(chan catalogResult, 1)
+	s.requests[requestID] = responseCh
+	return requestID, responseCh
+}
+
+func (s *webrtcSession) unregisterCatalogRequest(requestID string) {
+	s.requestMu.Lock()
+	responseCh := s.requests[requestID]
+	delete(s.requests, requestID)
+	s.requestMu.Unlock()
+
+	if responseCh != nil {
+		close(responseCh)
+	}
+}
+
+func (s *webrtcSession) completeCatalogRequest(requestID string, result catalogResult) {
+	s.requestMu.Lock()
+	responseCh := s.requests[requestID]
+	if responseCh != nil {
+		delete(s.requests, requestID)
+	}
+	s.requestMu.Unlock()
+
+	if responseCh == nil {
+		return
+	}
+	responseCh <- result
+	close(responseCh)
+}
+
+func (s *webrtcSession) abortCatalogRequests(err error) {
+	s.requestMu.Lock()
+	requests := make([]chan catalogResult, 0, len(s.requests))
+	for requestID, responseCh := range s.requests {
+		requests = append(requests, responseCh)
+		delete(s.requests, requestID)
+	}
+	s.requestMu.Unlock()
+
+	for _, responseCh := range requests {
+		responseCh <- catalogResult{err: err}
+		close(responseCh)
+	}
 }
 
 func (s *webrtcSession) addRemoteICECandidate(candidate pion.ICECandidateInit) error {

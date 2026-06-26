@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 	desktopapp "github.com/zth/p2peer/apps/desktop/app"
 	hometestsupport "github.com/zth/p2peer/apps/homenode/testsupport"
+	"github.com/zth/p2peer/apps/shared/protocol"
 )
 
 const testNodeID = "node-dev-001"
@@ -49,7 +52,13 @@ type sessionDescriptionBody struct {
 func NewWebRTCTestEnv(t *testing.T) *WebRTCTestEnv {
 	t.Helper()
 
-	manager, err := hometestsupport.NewWebRTCManager(testNodeID)
+	mediaRoot := t.TempDir()
+	mediaFile := filepath.Join(mediaRoot, "movie.mp4")
+	if err := os.WriteFile(mediaFile, []byte("demo-media"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	manager, err := hometestsupport.NewWebRTCManager(testNodeID, hometestsupport.WithCatalogRoot(mediaRoot))
 	if err != nil {
 		t.Fatalf("NewWebRTCManager() error = %v", err)
 	}
@@ -178,6 +187,27 @@ func TestControlChannelHelloHandshake(t *testing.T) {
 	}
 }
 
+func TestCatalogListReturnsPlayableItems(t *testing.T) {
+	env := NewWebRTCTestEnv(t)
+	if err := env.ConnectPeers(); err != nil {
+		t.Fatalf("ConnectPeers() error = %v", err)
+	}
+
+	items, err := env.RequestCatalog("/")
+	if err != nil {
+		t.Fatalf("RequestCatalog() error = %v", err)
+	}
+	if len(items) == 0 {
+		t.Fatal("expected catalog items")
+	}
+	if !items[0].Playable {
+		t.Fatal("expected playable item")
+	}
+	if items[0].Name != "movie.mp4" {
+		t.Fatalf("name = %s", items[0].Name)
+	}
+}
+
 func (e *WebRTCTestEnv) handleSignalMessage(msg signalMessage) error {
 	switch msg.Type {
 	case "webrtc.offer":
@@ -303,4 +333,18 @@ func mustMarshal(v any) string {
 		panic(err)
 	}
 	return string(raw)
+}
+
+func (e *WebRTCTestEnv) RequestCatalog(path string) ([]protocol.CatalogItem, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	items, err := e.client.RequestCatalog(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.currentServerError(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

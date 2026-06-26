@@ -10,8 +10,32 @@ type WebRTCManager struct {
 	inner *homewebrtc.Manager
 }
 
-func NewWebRTCManager(nodeID string) (*WebRTCManager, error) {
-	manager, err := homewebrtc.NewManager(nodeID)
+type Option func(*options)
+
+type options struct {
+	catalogRoot string
+}
+
+func WithCatalogRoot(root string) Option {
+	return func(opts *options) {
+		opts.catalogRoot = root
+	}
+}
+
+func NewWebRTCManager(nodeID string, opts ...Option) (*WebRTCManager, error) {
+	var cfg options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	managerOpts := make([]homewebrtc.ManagerOption, 0, 1)
+	if cfg.catalogRoot != "" {
+		managerOpts = append(managerOpts, homewebrtc.WithCatalogRoot(cfg.catalogRoot))
+	}
+
+	manager, err := homewebrtc.NewManager(nodeID, managerOpts...)
 	if err != nil {
 		return nil, err
 	}

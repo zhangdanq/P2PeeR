@@ -4,6 +4,7 @@ const (
 	CatalogListRequestType  = "catalog.list.request"
 	CatalogListResponseType = "catalog.list.response"
 	CatalogErrorType        = "catalog.error"
+	CatalogListDefaultLimit = 100
 )
 
 type CatalogListRequestPayload struct {

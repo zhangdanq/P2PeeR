@@ -4,21 +4,31 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	pion "github.com/pion/webrtc/v4"
+	"github.com/zth/p2peer/apps/homenode/internal/catalog"
 	"github.com/zth/p2peer/apps/shared/protocol"
 )
 
-const controlDataChannelLabel = "control"
+const (
+	controlDataChannelLabel = "control"
+	catalogDataChannelLabel = "catalog"
+)
+
+type ManagerOption func(*Manager)
+
+type catalogLister func(path string, limit int) ([]protocol.CatalogItem, error)
 
 type Manager struct {
 	nodeID string
 
-	mu       sync.Mutex
-	sessions map[string]*session
-	iceSink  func(sessionID string, candidateJSON string)
+	mu          sync.Mutex
+	sessions    map[string]*session
+	iceSink     func(sessionID string, candidateJSON string)
+	catalogList catalogLister
 }
 
 type session struct {
@@ -35,15 +45,52 @@ type session struct {
 	pendingRemoteICEQueue []pion.ICECandidateInit
 }
 
-func NewManager(nodeID string) (*Manager, error) {
+func NewManager(nodeID string, opts ...ManagerOption) (*Manager, error) {
 	if strings.TrimSpace(nodeID) == "" {
 		return nil, fmt.Errorf("node id is required")
 	}
 
-	return &Manager{
+	manager := &Manager{
 		nodeID:   nodeID,
 		sessions: make(map[string]*session),
-	}, nil
+		catalogList: func(string, int) ([]protocol.CatalogItem, error) {
+			return nil, fmt.Errorf("catalog source is not configured")
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(manager)
+		}
+	}
+
+	return manager, nil
+}
+
+func WithCatalogRoot(root string) ManagerOption {
+	root = strings.TrimSpace(root)
+	return func(m *Manager) {
+		if root == "" {
+			return
+		}
+		m.catalogList = func(requestPath string, limit int) ([]protocol.CatalogItem, error) {
+			targetRoot, err := resolveCatalogPath(root, requestPath)
+			if err != nil {
+				return nil, err
+			}
+
+			items, err := catalog.Scan(targetRoot)
+			if err != nil {
+				return nil, err
+			}
+			if limit <= 0 {
+				limit = protocol.CatalogListDefaultLimit
+			}
+			if limit < len(items) {
+				items = items[:limit]
+			}
+			return items, nil
+		}
+	}
 }
 
 func (m *Manager) SetLocalICECandidateSink(sink func(sessionID string, candidateJSON string)) {
@@ -187,21 +234,26 @@ func (m *Manager) ensureSession(sessionID string) (*session, error) {
 	})
 
 	pc.OnDataChannel(func(dc *pion.DataChannel) {
-		if dc.Label() != controlDataChannelLabel {
-			return
+		switch dc.Label() {
+		case controlDataChannelLabel:
+			dc.OnOpen(func() {
+				if err := m.sendControlHello(sess, dc); err != nil {
+					_ = m.closeSession(sessionID)
+				}
+			})
+
+			dc.OnMessage(func(msg pion.DataChannelMessage) {
+				if err := m.handleControlMessage(sess, msg.Data); err != nil {
+					_ = m.closeSession(sessionID)
+				}
+			})
+		case catalogDataChannelLabel:
+			dc.OnMessage(func(msg pion.DataChannelMessage) {
+				if err := m.handleCatalogMessage(dc, msg.Data); err != nil {
+					_ = m.closeSession(sessionID)
+				}
+			})
 		}
-
-		dc.OnOpen(func() {
-			if err := m.sendControlHello(sess, dc); err != nil {
-				_ = m.closeSession(sessionID)
-			}
-		})
-
-		dc.OnMessage(func(msg pion.DataChannelMessage) {
-			if err := m.handleControlMessage(sess, msg.Data); err != nil {
-				_ = m.closeSession(sessionID)
-			}
-		})
 	})
 
 	return sess, nil
@@ -256,6 +308,70 @@ func (m *Manager) handleControlMessage(sess *session, raw []byte) error {
 	default:
 		return nil
 	}
+}
+
+func (m *Manager) handleCatalogMessage(dc *pion.DataChannel, raw []byte) error {
+	msg, err := protocol.Decode(raw)
+	if err != nil {
+		return fmt.Errorf("decode catalog message: %w", err)
+	}
+
+	switch msg.Type {
+	case protocol.CatalogListRequestType:
+		var payload protocol.CatalogListRequestPayload
+		if err := msg.DecodePayload(&payload); err != nil {
+			return fmt.Errorf("decode catalog list payload: %w", err)
+		}
+
+		items, err := m.listCatalog(payload.Path, payload.Limit)
+		if err != nil {
+			return m.sendCatalogError(dc, msg.RequestID, "catalog_list_failed", err.Error())
+		}
+
+		response, err := protocol.Encode(protocol.NewEnvelope(protocol.CatalogListResponseType, msg.RequestID, protocol.CatalogListResponsePayload{
+			Items: items,
+		}))
+		if err != nil {
+			return fmt.Errorf("encode catalog list response: %w", err)
+		}
+		if err := dc.Send(response); err != nil {
+			return fmt.Errorf("send catalog list response: %w", err)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (m *Manager) listCatalog(path string, limit int) ([]protocol.CatalogItem, error) {
+	m.mu.Lock()
+	list := m.catalogList
+	m.mu.Unlock()
+	if list == nil {
+		return nil, fmt.Errorf("catalog source is not configured")
+	}
+	if strings.TrimSpace(path) == "" {
+		path = "/"
+	}
+	return list(path, limit)
+}
+
+func (m *Manager) sendCatalogError(dc *pion.DataChannel, requestID, code, message string) error {
+	raw, err := protocol.Encode(protocol.Envelope{
+		Type:      protocol.CatalogErrorType,
+		RequestID: requestID,
+		Error: &protocol.ErrorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode catalog error: %w", err)
+	}
+	if err := dc.Send(raw); err != nil {
+		return fmt.Errorf("send catalog error: %w", err)
+	}
+	return nil
 }
 
 func (s *session) markControlHelloSent() {
@@ -318,4 +434,33 @@ func (s *session) markRemoteDescriptionReady() error {
 	}
 
 	return nil
+}
+
+func resolveCatalogPath(root, requestPath string) (string, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve catalog root: %w", err)
+	}
+
+	requestPath = strings.TrimSpace(requestPath)
+	if requestPath == "" || requestPath == "/" {
+		return absRoot, nil
+	}
+
+	cleanRequest := filepath.Clean("/" + requestPath)
+	candidate := filepath.Join(absRoot, filepath.FromSlash(strings.TrimPrefix(cleanRequest, "/")))
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve catalog path: %w", err)
+	}
+
+	rel, err := filepath.Rel(absRoot, absCandidate)
+	if err != nil {
+		return "", fmt.Errorf("compare catalog path: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("catalog path %q escapes root", requestPath)
+	}
+
+	return absCandidate, nil
 }
