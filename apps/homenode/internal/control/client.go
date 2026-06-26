@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,7 +17,71 @@ import (
 
 type SignalConn interface {
 	ReadJSON(v any) error
+	WriteJSON(v any) error
 	Close() error
+}
+
+const (
+	MessageTypeOffer        = "webrtc.offer"
+	MessageTypeAnswer       = "webrtc.answer"
+	MessageTypeICECandidate = "webrtc.ice_candidate"
+	MessageTypeError        = "webrtc.error"
+)
+
+type SignalMessage struct {
+	Type      string `json:"type"`
+	SessionID string `json:"session_id"`
+	NodeID    string `json:"node_id"`
+	PeerID    string `json:"peer_id"`
+	Body      string `json:"body"`
+}
+
+type SessionDescriptionBody struct {
+	Type string `json:"type,omitempty"`
+	SDP  string `json:"sdp"`
+}
+
+type ICECandidateBody struct {
+	Candidate        string  `json:"candidate"`
+	SDPMid           *string `json:"sdpMid,omitempty"`
+	SDPMLineIndex    *uint16 `json:"sdpMLineIndex,omitempty"`
+	UsernameFragment *string `json:"usernameFragment,omitempty"`
+}
+
+func NewSignalMessage(messageType, sessionID, nodeID, peerID string, body any) (SignalMessage, error) {
+	if strings.TrimSpace(messageType) == "" {
+		return SignalMessage{}, errors.New("signal message type is required")
+	}
+
+	rawBody := ""
+	if body != nil {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return SignalMessage{}, fmt.Errorf("marshal signal body: %w", err)
+		}
+		rawBody = string(payload)
+	}
+
+	return SignalMessage{
+		Type:      messageType,
+		SessionID: sessionID,
+		NodeID:    nodeID,
+		PeerID:    peerID,
+		Body:      rawBody,
+	}, nil
+}
+
+func (m SignalMessage) DecodeBody(target any) error {
+	if target == nil {
+		return errors.New("signal body target is required")
+	}
+	if strings.TrimSpace(m.Body) == "" {
+		return errors.New("signal body is empty")
+	}
+	if err := json.Unmarshal([]byte(m.Body), target); err != nil {
+		return fmt.Errorf("unmarshal signal body: %w", err)
+	}
+	return nil
 }
 
 type HeartbeatRequest struct {

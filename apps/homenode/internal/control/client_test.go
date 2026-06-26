@@ -92,3 +92,34 @@ func TestClientOpenControlChannel(t *testing.T) {
 		t.Fatalf("type = %s", msg["type"])
 	}
 }
+
+func TestNewSignalMessageAndDecodeBody(t *testing.T) {
+	msg, err := NewSignalMessage(
+		MessageTypeOffer,
+		"sess-1",
+		"node-1",
+		"peer-1",
+		SessionDescriptionBody{
+			Type: "offer",
+			SDP:  "fake-offer",
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewSignalMessage() error = %v", err)
+	}
+
+	if msg.Type != MessageTypeOffer {
+		t.Fatalf("type = %s", msg.Type)
+	}
+	if msg.SessionID != "sess-1" {
+		t.Fatalf("session_id = %s", msg.SessionID)
+	}
+
+	var body SessionDescriptionBody
+	if err := msg.DecodeBody(&body); err != nil {
+		t.Fatalf("DecodeBody() error = %v", err)
+	}
+	if body.SDP != "fake-offer" {
+		t.Fatalf("sdp = %s", body.SDP)
+	}
+}

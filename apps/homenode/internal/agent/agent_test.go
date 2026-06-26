@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"sync"
@@ -50,24 +51,119 @@ func (f *fakeControlClient) Requests() []control.HeartbeatRequest {
 }
 
 type fakeSignalConn struct {
-	closed chan struct{}
-	once   sync.Once
+	mu      sync.Mutex
+	reads   []control.SignalMessage
+	writes  []control.SignalMessage
+	closed  bool
+	closeMu sync.Once
 }
 
-func newFakeSignalConn() *fakeSignalConn {
-	return &fakeSignalConn{closed: make(chan struct{})}
+func newFakeSignalConn(messages ...control.SignalMessage) *fakeSignalConn {
+	return &fakeSignalConn{reads: messages}
 }
 
 func (f *fakeSignalConn) ReadJSON(v any) error {
-	<-f.closed
-	return io.EOF
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.closed || len(f.reads) == 0 {
+		return io.EOF
+	}
+
+	msg := f.reads[0]
+	f.reads = f.reads[1:]
+
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, v)
+}
+
+func (f *fakeSignalConn) WriteJSON(v any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.closed {
+		return io.EOF
+	}
+
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	var msg control.SignalMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return err
+	}
+	f.writes = append(f.writes, msg)
+	return nil
 }
 
 func (f *fakeSignalConn) Close() error {
-	f.once.Do(func() {
-		close(f.closed)
+	f.closeMu.Do(func() {
+		f.mu.Lock()
+		f.closed = true
+		f.mu.Unlock()
 	})
 	return nil
+}
+
+func (f *fakeSignalConn) Writes() []control.SignalMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	out := make([]control.SignalMessage, len(f.writes))
+	copy(out, f.writes)
+	return out
+}
+
+type fakeWebRTCManager struct {
+	mu           sync.Mutex
+	answerSDP    string
+	offerErr     error
+	iceErr       error
+	offerSession string
+	offerSDP     string
+	iceSession   string
+	iceCandidate string
+	localICESink func(sessionID string, candidateJSON string)
+}
+
+func (f *fakeWebRTCManager) HandleOffer(sessionID string, offerSDP string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.offerSession = sessionID
+	f.offerSDP = offerSDP
+	return f.answerSDP, f.offerErr
+}
+
+func (f *fakeWebRTCManager) AddICECandidate(sessionID string, candidateJSON string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.iceSession = sessionID
+	f.iceCandidate = candidateJSON
+	return f.iceErr
+}
+
+func (f *fakeWebRTCManager) SetLocalICECandidateSink(sink func(sessionID string, candidateJSON string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.localICESink = sink
+}
+
+func (f *fakeWebRTCManager) EmitLocalICE(sessionID string, candidateJSON string) {
+	f.mu.Lock()
+	sink := f.localICESink
+	f.mu.Unlock()
+
+	if sink != nil {
+		sink(sessionID, candidateJSON)
+	}
 }
 
 type discardLogger struct{}
@@ -187,5 +283,163 @@ func TestAgentRunReturnsHeartbeatError(t *testing.T) {
 
 	if err := agent.Run(context.Background()); err == nil {
 		t.Fatal("expected heartbeat error")
+	}
+}
+
+func TestAgentReadControlLoopHandlesOfferAndWritesAnswer(t *testing.T) {
+	offerMessage, err := control.NewSignalMessage(
+		control.MessageTypeOffer,
+		"sess-1",
+		"node-1",
+		"peer-1",
+		control.SessionDescriptionBody{
+			Type: "offer",
+			SDP:  "fake-offer",
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewSignalMessage() error = %v", err)
+	}
+
+	manager := &fakeWebRTCManager{answerSDP: "fake-answer"}
+	conn := newFakeSignalConn(offerMessage)
+	agent := New(
+		"node-1",
+		"home-node",
+		"wsl",
+		"/tmp/media",
+		&fakeControlClient{},
+		WithLogger(discardLogger{}),
+		WithWebRTCManager(manager),
+	)
+
+	agent.readControlLoop(context.Background(), conn)
+
+	if manager.offerSession != "sess-1" {
+		t.Fatalf("offer session = %s", manager.offerSession)
+	}
+	if manager.offerSDP != "fake-offer" {
+		t.Fatalf("offer sdp = %s", manager.offerSDP)
+	}
+
+	writes := conn.Writes()
+	if len(writes) != 1 {
+		t.Fatalf("len(writes) = %d", len(writes))
+	}
+	if writes[0].Type != control.MessageTypeAnswer {
+		t.Fatalf("type = %s", writes[0].Type)
+	}
+	if writes[0].PeerID != "peer-1" {
+		t.Fatalf("peer_id = %s", writes[0].PeerID)
+	}
+
+	var answer control.SessionDescriptionBody
+	if err := writes[0].DecodeBody(&answer); err != nil {
+		t.Fatalf("DecodeBody() error = %v", err)
+	}
+	if answer.SDP != "fake-answer" {
+		t.Fatalf("answer sdp = %s", answer.SDP)
+	}
+}
+
+func TestAgentReadControlLoopForwardsICECandidate(t *testing.T) {
+	iceMessage, err := control.NewSignalMessage(
+		control.MessageTypeICECandidate,
+		"sess-1",
+		"node-1",
+		"peer-1",
+		control.ICECandidateBody{
+			Candidate: "candidate:1 1 udp 1 127.0.0.1 3478 typ host",
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewSignalMessage() error = %v", err)
+	}
+
+	manager := &fakeWebRTCManager{}
+	conn := newFakeSignalConn(iceMessage)
+	agent := New(
+		"node-1",
+		"home-node",
+		"wsl",
+		"/tmp/media",
+		&fakeControlClient{},
+		WithLogger(discardLogger{}),
+		WithWebRTCManager(manager),
+	)
+
+	agent.readControlLoop(context.Background(), conn)
+
+	if manager.iceSession != "sess-1" {
+		t.Fatalf("ice session = %s", manager.iceSession)
+	}
+	if manager.iceCandidate == "" {
+		t.Fatal("expected forwarded ice candidate")
+	}
+}
+
+func TestAgentRunWiresLocalICECandidatesToControlChannel(t *testing.T) {
+	conn := newFakeSignalConn()
+	manager := &fakeWebRTCManager{}
+	client := &fakeControlClient{
+		signalConn:    conn,
+		notifyRequest: make(chan struct{}, 1),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	agent := New(
+		"node-1",
+		"home-node",
+		"wsl",
+		"/tmp/media",
+		client,
+		WithLogger(discardLogger{}),
+		WithWebRTCManager(manager),
+		WithHeartbeatInterval(time.Hour),
+		WithScanner(func(string) ([]catalog.MediaItem, error) {
+			return []catalog.MediaItem{{ID: "item-1", Name: "movie.mp4"}}, nil
+		}),
+	)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- agent.Run(ctx)
+	}()
+
+	select {
+	case <-client.notifyRequest:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial heartbeat")
+	}
+
+	manager.EmitLocalICE("sess-ice", `{"candidate":"candidate:1 1 udp 1 127.0.0.1 3478 typ host"}`)
+
+	deadline := time.Now().Add(time.Second)
+	for len(conn.Writes()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not exit after cancellation")
+	}
+
+	writes := conn.Writes()
+	if len(writes) != 1 {
+		t.Fatalf("len(writes) = %d", len(writes))
+	}
+	if writes[0].Type != control.MessageTypeICECandidate {
+		t.Fatalf("type = %s", writes[0].Type)
+	}
+	if writes[0].SessionID != "sess-ice" {
+		t.Fatalf("session_id = %s", writes[0].SessionID)
 	}
 }

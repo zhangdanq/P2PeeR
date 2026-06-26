@@ -10,6 +10,7 @@ import (
 	"github.com/zth/p2peer/apps/homenode/internal/agent"
 	"github.com/zth/p2peer/apps/homenode/internal/config"
 	"github.com/zth/p2peer/apps/homenode/internal/control"
+	homewebrtc "github.com/zth/p2peer/apps/homenode/internal/webrtc"
 )
 
 func main() {
@@ -25,12 +26,17 @@ func main() {
 	defer stop()
 
 	client := control.NewClient(cfg.ControlPlane.BaseURL, nil)
+	manager, err := homewebrtc.NewManager(cfg.Node.ID)
+	if err != nil {
+		log.Fatal(err)
+	}
 	nodeAgent := agent.New(
 		cfg.Node.ID,
 		cfg.Node.Name,
 		cfg.Node.Runtime,
 		cfg.Media.Root,
 		client,
+		agent.WithWebRTCManager(manager),
 	)
 
 	log.Printf("home node %s starting against %s", cfg.Node.ID, cfg.ControlPlane.BaseURL)

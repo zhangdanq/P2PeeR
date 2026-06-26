@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/zth/p2peer/apps/homenode/internal/catalog"
@@ -22,6 +23,12 @@ type Logger interface {
 	Printf(format string, v ...any)
 }
 
+type WebRTCManager interface {
+	HandleOffer(sessionID string, offerSDP string) (string, error)
+	AddICECandidate(sessionID string, candidateJSON string) error
+	SetLocalICECandidateSink(sink func(sessionID string, candidateJSON string))
+}
+
 type Snapshot struct {
 	NodeID  string
 	Name    string
@@ -35,6 +42,7 @@ type Agent struct {
 	runtime           string
 	mediaRoot         string
 	controlClient     ControlClient
+	webrtcManager     WebRTCManager
 	scan              func(root string) ([]catalog.MediaItem, error)
 	heartbeatInterval time.Duration
 	logger            Logger
@@ -82,6 +90,12 @@ func WithLogger(logger Logger) Option {
 		if logger != nil {
 			a.logger = logger
 		}
+	}
+}
+
+func WithWebRTCManager(manager WebRTCManager) Option {
+	return func(a *Agent) {
+		a.webrtcManager = manager
 	}
 }
 
@@ -133,6 +147,13 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	if conn != nil {
 		defer conn.Close()
+		if a.webrtcManager != nil {
+			a.webrtcManager.SetLocalICECandidateSink(func(sessionID string, candidateJSON string) {
+				if err := a.writeSignalMessage(conn, control.MessageTypeICECandidate, sessionID, "", candidateJSON); err != nil && a.logger != nil {
+					a.logger.Printf("send local ice candidate failed: %v", err)
+				}
+			})
+		}
 		go a.readControlLoop(ctx, conn)
 	}
 
@@ -157,7 +178,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 func (a *Agent) readControlLoop(ctx context.Context, conn control.SignalConn) {
 	for {
-		var msg map[string]any
+		var msg control.SignalMessage
 		err := conn.ReadJSON(&msg)
 		if err != nil {
 			if ctx.Err() == nil && !errors.Is(err, io.EOF) && a.logger != nil {
@@ -165,5 +186,70 @@ func (a *Agent) readControlLoop(ctx context.Context, conn control.SignalConn) {
 			}
 			return
 		}
+
+		if err := a.handleSignalMessage(conn, msg); err != nil && a.logger != nil {
+			a.logger.Printf("handle control signal %s failed: %v", msg.Type, err)
+		}
 	}
+}
+
+func (a *Agent) handleSignalMessage(conn control.SignalConn, msg control.SignalMessage) error {
+	switch msg.Type {
+	case control.MessageTypeOffer:
+		if a.webrtcManager == nil {
+			return errors.New("webrtc manager is not configured")
+		}
+
+		var offer control.SessionDescriptionBody
+		if err := msg.DecodeBody(&offer); err != nil {
+			return a.writeSignalError(conn, msg, err)
+		}
+		if strings.TrimSpace(offer.SDP) == "" {
+			return a.writeSignalError(conn, msg, errors.New("offer sdp is required"))
+		}
+
+		answerSDP, err := a.webrtcManager.HandleOffer(msg.SessionID, offer.SDP)
+		if err != nil {
+			return a.writeSignalError(conn, msg, err)
+		}
+		return a.writeSignalMessage(conn, control.MessageTypeAnswer, msg.SessionID, msg.PeerID, control.SessionDescriptionBody{
+			Type: "answer",
+			SDP:  answerSDP,
+		})
+	case control.MessageTypeICECandidate:
+		if a.webrtcManager == nil {
+			return errors.New("webrtc manager is not configured")
+		}
+		if strings.TrimSpace(msg.Body) == "" {
+			return a.writeSignalError(conn, msg, errors.New("ice candidate is required"))
+		}
+		if err := a.webrtcManager.AddICECandidate(msg.SessionID, msg.Body); err != nil {
+			return a.writeSignalError(conn, msg, err)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (a *Agent) writeSignalError(conn control.SignalConn, msg control.SignalMessage, signalErr error) error {
+	if conn == nil {
+		return signalErr
+	}
+
+	writeErr := a.writeSignalMessage(conn, control.MessageTypeError, msg.SessionID, msg.PeerID, map[string]string{
+		"message": signalErr.Error(),
+	})
+	if writeErr != nil {
+		return errors.Join(signalErr, writeErr)
+	}
+	return signalErr
+}
+
+func (a *Agent) writeSignalMessage(conn control.SignalConn, messageType, sessionID, peerID string, body any) error {
+	msg, err := control.NewSignalMessage(messageType, sessionID, a.nodeID, peerID, body)
+	if err != nil {
+		return err
+	}
+	return conn.WriteJSON(msg)
 }
