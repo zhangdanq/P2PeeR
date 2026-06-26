@@ -188,7 +188,7 @@ func TestAgentHeartbeatScansCatalogAndSendsNodeInfo(t *testing.T) {
 			if root != "/tmp/media" {
 				t.Fatalf("root = %s", root)
 			}
-			return []catalog.MediaItem{{ID: "item-1", Name: "movie.mp4"}}, nil
+			return []catalog.MediaItem{{MediaID: "item-1", Name: "movie.mp4", Playable: true}}, nil
 		}),
 	)
 
@@ -230,7 +230,7 @@ func TestAgentRunSendsImmediateAndPeriodicHeartbeats(t *testing.T) {
 		WithLogger(discardLogger{}),
 		WithHeartbeatInterval(10*time.Millisecond),
 		WithScanner(func(string) ([]catalog.MediaItem, error) {
-			return []catalog.MediaItem{{ID: "item-1", Name: "movie.mp4"}}, nil
+			return []catalog.MediaItem{{MediaID: "item-1", Name: "movie.mp4", Playable: true}}, nil
 		}),
 	)
 
@@ -399,7 +399,7 @@ func TestAgentRunWiresLocalICECandidatesToControlChannel(t *testing.T) {
 		WithWebRTCManager(manager),
 		WithHeartbeatInterval(time.Hour),
 		WithScanner(func(string) ([]catalog.MediaItem, error) {
-			return []catalog.MediaItem{{ID: "item-1", Name: "movie.mp4"}}, nil
+			return []catalog.MediaItem{{MediaID: "item-1", Name: "movie.mp4", Playable: true}}, nil
 		}),
 	)
 

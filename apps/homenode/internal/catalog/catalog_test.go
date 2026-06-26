@@ -38,7 +38,31 @@ func TestScanner_ScanReturnsMediaItems(t *testing.T) {
 	if filepath.Dir(items[0].Path) != dir {
 		t.Fatalf("path dir = %s", filepath.Dir(items[0].Path))
 	}
-	if items[0].ID == "" {
+	if items[0].MediaID == "" {
 		t.Fatal("expected non-empty media id")
+	}
+	if items[0].SizeBytes != int64(len("demo-video")) {
+		t.Fatalf("size bytes = %d", items[0].SizeBytes)
+	}
+	if items[0].Kind != "video" {
+		t.Fatalf("kind = %s", items[0].Kind)
+	}
+	if items[0].Container != "mp4" {
+		t.Fatalf("container = %s", items[0].Container)
+	}
+	if !items[0].Playable {
+		t.Fatal("expected video item to be playable")
+	}
+	if items[0].PlaybackProfile.PreferredDelivery != "direct" {
+		t.Fatalf("preferred delivery = %s", items[0].PlaybackProfile.PreferredDelivery)
+	}
+	if items[0].PlaybackProfile.EstimatedBitrateKbps <= 0 {
+		t.Fatalf("estimated bitrate = %d", items[0].PlaybackProfile.EstimatedBitrateKbps)
+	}
+	if items[1].Kind != "audio" {
+		t.Fatalf("kind = %s", items[1].Kind)
+	}
+	if items[1].PlaybackProfile.PreferredDelivery != "stream" {
+		t.Fatalf("preferred delivery = %s", items[1].PlaybackProfile.PreferredDelivery)
 	}
 }

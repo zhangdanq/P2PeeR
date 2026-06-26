@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/zth/p2peer/apps/homenode/internal/media"
+	"github.com/zth/p2peer/apps/shared/protocol"
 )
 
 var supportedExtensions = map[string]struct{}{
@@ -21,12 +24,9 @@ var supportedExtensions = map[string]struct{}{
 	".wav":  {},
 }
 
-type MediaItem struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Path string `json:"path"`
-	Size int64  `json:"size"`
-}
+type PlaybackProfile = protocol.PlaybackProfile
+
+type MediaItem = protocol.CatalogItem
 
 func Scan(root string) ([]MediaItem, error) {
 	entries, err := os.ReadDir(root)
@@ -51,11 +51,21 @@ func Scan(root string) ([]MediaItem, error) {
 		}
 
 		fullPath := filepath.Join(root, entry.Name())
+		kind := mediaKind(ext)
 		items = append(items, MediaItem{
-			ID:   mediaID(entry.Name()),
-			Name: entry.Name(),
-			Path: fullPath,
-			Size: info.Size(),
+			MediaID:     mediaID(entry.Name()),
+			Name:        entry.Name(),
+			Path:        fullPath,
+			SizeBytes:   info.Size(),
+			Kind:        kind,
+			Container:   strings.TrimPrefix(ext, "."),
+			DurationSec: 0,
+			Playable:    true,
+			PlaybackProfile: PlaybackProfile{
+				RequiresTranscode:    false,
+				PreferredDelivery:    preferredDeliveryForKind(kind),
+				EstimatedBitrateKbps: media.DefaultPlaybackBitrateKbps,
+			},
 		})
 	}
 
@@ -69,4 +79,22 @@ func Scan(root string) ([]MediaItem, error) {
 func mediaID(name string) string {
 	sum := sha1.Sum([]byte(name))
 	return hex.EncodeToString(sum[:8])
+}
+
+func mediaKind(ext string) string {
+	switch ext {
+	case ".mp3", ".flac", ".wav", ".m4a":
+		return "audio"
+	default:
+		return "video"
+	}
+}
+
+func preferredDeliveryForKind(kind string) string {
+	switch kind {
+	case "audio":
+		return "stream"
+	default:
+		return media.ModeDirect
+	}
 }
