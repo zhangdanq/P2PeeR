@@ -300,7 +300,7 @@ func (c *WebRTCClient) RequestCatalog(ctx context.Context, path string) ([]proto
 		return nil, ctx.Err()
 	case result := <-responseCh:
 		if result.err != nil {
-			c.setState(connectionStateFailed)
+			c.setState(connectionStateConnected)
 			return nil, result.err
 		}
 		c.setState(connectionStateCatalogReady)
