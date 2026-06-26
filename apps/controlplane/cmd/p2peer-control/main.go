@@ -27,10 +27,14 @@ func main() {
 	nodeService := nodes.NewService(2 * time.Minute)
 	sessionBroker := session.NewBroker(cfg.JWT.Secret)
 	signalingHub := signaling.NewHub()
+	signalHandler := signaling.Handler{
+		Hub:    signalingHub,
+		Broker: sessionBroker,
+	}
 	router := httppkg.NewRouter(
 		auth.Handler{Service: authService},
 		nodes.Handler{Service: nodeService},
-		signaling.Handler{Hub: signalingHub, Broker: sessionBroker},
+		signalHandler,
 	)
 
 	log.Printf("control plane listening on %s", cfg.HTTP.Addr)
