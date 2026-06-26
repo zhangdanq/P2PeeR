@@ -36,6 +36,8 @@ type ConnectResult struct {
 	Message string `json:"message"`
 }
 
+type AppOption func(*App)
+
 type ControlPlaneClient interface {
 	Login(ctx context.Context, username, password string) (string, error)
 	Nodes(ctx context.Context, token string) ([]Node, error)
@@ -46,14 +48,36 @@ type App struct {
 	ctx    context.Context
 	client ControlPlaneClient
 
-	mu    sync.RWMutex
-	token string
+	mu            sync.RWMutex
+	token         string
+	webrtc        WebRTCSessionStarter
+	webrtcFactory func() WebRTCSessionStarter
 }
 
-func New(client ControlPlaneClient) *App {
-	return &App{
+func New(client ControlPlaneClient, opts ...AppOption) *App {
+	app := &App{
 		client: client,
 		ctx:    context.Background(),
+	}
+
+	if signalOpener, ok := client.(signalChannelOpener); ok {
+		app.webrtcFactory = func() WebRTCSessionStarter {
+			return NewWebRTCClient(defaultPeerID, signalOpener)
+		}
+	}
+
+	for _, opt := range opts {
+		opt(app)
+	}
+
+	return app
+}
+
+func WithWebRTCFactory(factory func() WebRTCSessionStarter) AppOption {
+	return func(a *App) {
+		if factory != nil {
+			a.webrtcFactory = factory
+		}
 	}
 }
 
@@ -89,7 +113,28 @@ func (a *App) ConnectNode(nodeID string) (*ConnectResult, error) {
 		return nil, err
 	}
 
-	return a.client.ConnectNode(a.context(), token, nodeID)
+	a.mu.RLock()
+	factory := a.webrtcFactory
+	a.mu.RUnlock()
+	if factory == nil {
+		return nil, errors.New("webrtc client is not configured")
+	}
+
+	sessionStarter := factory()
+	if sessionStarter == nil {
+		return nil, errors.New("webrtc client factory returned nil")
+	}
+
+	result, err := sessionStarter.StartSession(a.context(), token, nodeID)
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	a.webrtc = sessionStarter
+	a.mu.Unlock()
+
+	return result, nil
 }
 
 func (a *App) currentToken() (string, error) {
@@ -194,40 +239,7 @@ func (c *HTTPControlPlaneClient) Nodes(ctx context.Context, token string) ([]Nod
 }
 
 func (c *HTTPControlPlaneClient) ConnectNode(ctx context.Context, token, nodeID string) (*ConnectResult, error) {
-	wsURL, err := websocketURL(c.baseURL, c.peerID)
-	if err != nil {
-		return nil, err
-	}
-
-	headers := http.Header{}
-	if token != "" {
-		headers.Set("Authorization", "Bearer "+token)
-	}
-
-	conn, _, err := c.dialer.DialContext(ctx, wsURL, headers)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-
-	payload := struct {
-		NodeID string `json:"node_id"`
-		Type   string `json:"type"`
-		Body   string `json:"body"`
-	}{
-		NodeID: nodeID,
-		Type:   "offer",
-		Body:   `{"kind":"desktop-placeholder"}`,
-	}
-	if err := conn.WriteJSON(payload); err != nil {
-		return nil, err
-	}
-
-	return &ConnectResult{
-		NodeID:  nodeID,
-		Status:  "pending",
-		Message: "placeholder signaling offer sent",
-	}, nil
+	return NewWebRTCClient(c.peerID, c).StartSession(ctx, token, nodeID)
 }
 
 func websocketURL(baseURL, peerID string) (string, error) {

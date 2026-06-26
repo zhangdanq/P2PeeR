@@ -76,7 +76,17 @@ func TestApp_LoginThenLoadNodes(t *testing.T) {
 
 func TestApp_ConnectNodeTriggersPlaceholderCall(t *testing.T) {
 	client := &fakeControlPlane{}
-	a := New(client)
+	signalConn := &fakeSignalConn{}
+	a := New(
+		client,
+		WithWebRTCFactory(func() WebRTCSessionStarter {
+			return NewWebRTCClient(
+				"desktop-1",
+				&fakeSignalOpener{conn: signalConn},
+				WithSessionIDGenerator(func(string) string { return "sess-app-1" }),
+			)
+		}),
+	)
 
 	if _, err := a.Login("alice", "passw0rd"); err != nil {
 		t.Fatalf("Login() error = %v", err)
@@ -89,14 +99,22 @@ func TestApp_ConnectNodeTriggersPlaceholderCall(t *testing.T) {
 	if result.NodeID != "node-dev-001" {
 		t.Fatalf("node id = %s", result.NodeID)
 	}
-	if result.Status != "pending" {
+	if result.Status != connectionStateAwaitingAnswer {
 		t.Fatalf("status = %s", result.Status)
 	}
-	if client.lastConnectNodeID != "node-dev-001" {
-		t.Fatalf("last connected node = %s", client.lastConnectNodeID)
+	if client.lastConnectNodeID != "" {
+		t.Fatalf("expected legacy control-plane ConnectNode to stay unused, got %s", client.lastConnectNodeID)
 	}
-	if client.connectNodeCalls != 1 {
+	if client.connectNodeCalls != 0 {
 		t.Fatalf("connect calls = %d", client.connectNodeCalls)
+	}
+
+	writes := signalConn.Writes()
+	if len(writes) == 0 {
+		t.Fatal("expected real signaling offer to be written")
+	}
+	if _, ok := findSignalMessage(writes, "webrtc.offer"); !ok {
+		t.Fatalf("expected offer in signaling writes, got %#v", writes)
 	}
 }
 
