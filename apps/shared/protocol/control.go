@@ -5,6 +5,9 @@ const (
 	ControlReadyType = "control.ready"
 	ControlErrorType = "control.error"
 	ControlPingType  = "control.ping"
+
+	ControlRoleDesktop = "desktop"
+	ControlRoleNode    = "node"
 )
 
 type ControlHelloPayload struct {

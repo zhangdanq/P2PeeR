@@ -32,15 +32,15 @@ func TestManager_HandleOfferReturnsAnswer(t *testing.T) {
 	}
 }
 
-func TestManager_AddICECandidateRequiresSession(t *testing.T) {
+func TestManager_AddICECandidateBuffersBeforeOffer(t *testing.T) {
 	mgr, err := NewManager("node-dev-001")
 	if err != nil {
 		t.Fatalf("NewManager() error = %v", err)
 	}
 
 	err = mgr.AddICECandidate("missing-session", `{"candidate":"candidate:1 1 udp 1 127.0.0.1 3478 typ host"}`)
-	if err == nil {
-		t.Fatal("expected missing session error")
+	if err != nil {
+		t.Fatalf("AddICECandidate() error = %v", err)
 	}
 }
 

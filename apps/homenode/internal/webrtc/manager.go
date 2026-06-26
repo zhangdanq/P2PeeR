@@ -1,13 +1,17 @@
 package webrtc
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
 
 	pion "github.com/pion/webrtc/v4"
+	"github.com/zth/p2peer/apps/shared/protocol"
 )
+
+const controlDataChannelLabel = "control"
 
 type Manager struct {
 	nodeID string
@@ -19,6 +23,16 @@ type Manager struct {
 
 type session struct {
 	pc *pion.PeerConnection
+
+	helloMu              sync.Mutex
+	controlHelloSent     bool
+	controlHelloReceived bool
+	controlHelloOnce     sync.Once
+	controlHelloDone     chan struct{}
+
+	iceMu                 sync.Mutex
+	remoteDescriptionSet  bool
+	pendingRemoteICEQueue []pion.ICECandidateInit
 }
 
 func NewManager(nodeID string) (*Manager, error) {
@@ -37,6 +51,25 @@ func (m *Manager) SetLocalICECandidateSink(sink func(sessionID string, candidate
 	defer m.mu.Unlock()
 
 	m.iceSink = sink
+}
+
+func (m *Manager) WaitForControlHello(ctx context.Context, sessionID string) error {
+	m.mu.Lock()
+	sess := m.sessions[sessionID]
+	m.mu.Unlock()
+	if sess == nil {
+		return fmt.Errorf("session %s not found", sessionID)
+	}
+	if sess.controlHelloCompleted() {
+		return nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-sess.controlHelloDone:
+		return nil
+	}
 }
 
 func (m *Manager) HandleOffer(sessionID string, offerSDP string) (string, error) {
@@ -58,6 +91,9 @@ func (m *Manager) HandleOffer(sessionID string, offerSDP string) (string, error)
 	}
 	if err := sess.pc.SetRemoteDescription(offer); err != nil {
 		return "", fmt.Errorf("set remote description: %w", err)
+	}
+	if err := sess.markRemoteDescriptionReady(); err != nil {
+		return "", err
 	}
 
 	answer, err := sess.pc.CreateAnswer(nil)
@@ -86,11 +122,9 @@ func (m *Manager) AddICECandidate(sessionID string, candidateJSON string) error 
 		return fmt.Errorf("ice candidate is required")
 	}
 
-	m.mu.Lock()
-	sess := m.sessions[sessionID]
-	m.mu.Unlock()
-	if sess == nil {
-		return fmt.Errorf("session %s not found", sessionID)
+	sess, err := m.ensureSession(sessionID)
+	if err != nil {
+		return err
 	}
 
 	var candidate pion.ICECandidateInit
@@ -101,8 +135,8 @@ func (m *Manager) AddICECandidate(sessionID string, candidateJSON string) error 
 		return fmt.Errorf("ice candidate is required")
 	}
 
-	if err := sess.pc.AddICECandidate(candidate); err != nil {
-		return fmt.Errorf("add ice candidate: %w", err)
+	if err := sess.addRemoteICECandidate(candidate); err != nil {
+		return err
 	}
 
 	return nil
@@ -121,7 +155,10 @@ func (m *Manager) ensureSession(sessionID string) (*session, error) {
 		return nil, fmt.Errorf("create peer connection: %w", err)
 	}
 
-	sess := &session{pc: pc}
+	sess := &session{
+		pc:               pc,
+		controlHelloDone: make(chan struct{}),
+	}
 	m.sessions[sessionID] = sess
 
 	pc.OnICECandidate(func(candidate *pion.ICECandidate) {
@@ -149,6 +186,24 @@ func (m *Manager) ensureSession(sessionID string) (*session, error) {
 		}
 	})
 
+	pc.OnDataChannel(func(dc *pion.DataChannel) {
+		if dc.Label() != controlDataChannelLabel {
+			return
+		}
+
+		dc.OnOpen(func() {
+			if err := m.sendControlHello(sess, dc); err != nil {
+				_ = m.closeSession(sessionID)
+			}
+		})
+
+		dc.OnMessage(func(msg pion.DataChannelMessage) {
+			if err := m.handleControlMessage(sess, msg.Data); err != nil {
+				_ = m.closeSession(sessionID)
+			}
+		})
+	})
+
 	return sess, nil
 }
 
@@ -162,4 +217,105 @@ func (m *Manager) closeSession(sessionID string) error {
 		return nil
 	}
 	return sess.pc.Close()
+}
+
+func (m *Manager) sendControlHello(sess *session, dc *pion.DataChannel) error {
+	raw, err := protocol.Encode(protocol.NewEnvelope(protocol.ControlHelloType, "", protocol.ControlHelloPayload{
+		Role:            protocol.ControlRoleNode,
+		ProtocolVersion: protocol.ProtocolVersion,
+		NodeID:          m.nodeID,
+	}))
+	if err != nil {
+		return fmt.Errorf("encode control hello: %w", err)
+	}
+	if err := dc.Send(raw); err != nil {
+		return fmt.Errorf("send control hello: %w", err)
+	}
+
+	sess.markControlHelloSent()
+	return nil
+}
+
+func (m *Manager) handleControlMessage(sess *session, raw []byte) error {
+	msg, err := protocol.Decode(raw)
+	if err != nil {
+		return fmt.Errorf("decode control message: %w", err)
+	}
+
+	switch msg.Type {
+	case protocol.ControlHelloType:
+		var payload protocol.ControlHelloPayload
+		if err := msg.DecodePayload(&payload); err != nil {
+			return fmt.Errorf("decode control hello payload: %w", err)
+		}
+		if payload.ProtocolVersion != protocol.ProtocolVersion {
+			return fmt.Errorf("control protocol version mismatch: remote=%d local=%d", payload.ProtocolVersion, protocol.ProtocolVersion)
+		}
+		sess.markControlHelloReceived()
+		return nil
+	default:
+		return nil
+	}
+}
+
+func (s *session) markControlHelloSent() {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+
+	s.controlHelloSent = true
+	s.finishControlHelloLocked()
+}
+
+func (s *session) markControlHelloReceived() {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+
+	s.controlHelloReceived = true
+	s.finishControlHelloLocked()
+}
+
+func (s *session) finishControlHelloLocked() {
+	if !s.controlHelloSent || !s.controlHelloReceived {
+		return
+	}
+	s.controlHelloOnce.Do(func() {
+		close(s.controlHelloDone)
+	})
+}
+
+func (s *session) controlHelloCompleted() bool {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+	return s.controlHelloSent && s.controlHelloReceived
+}
+
+func (s *session) addRemoteICECandidate(candidate pion.ICECandidateInit) error {
+	s.iceMu.Lock()
+	if !s.remoteDescriptionSet {
+		s.pendingRemoteICEQueue = append(s.pendingRemoteICEQueue, candidate)
+		s.iceMu.Unlock()
+		return nil
+	}
+	s.iceMu.Unlock()
+
+	if err := s.pc.AddICECandidate(candidate); err != nil {
+		return fmt.Errorf("add ice candidate: %w", err)
+	}
+	return nil
+}
+
+func (s *session) markRemoteDescriptionReady() error {
+	s.iceMu.Lock()
+	s.remoteDescriptionSet = true
+	pending := append([]pion.ICECandidateInit(nil), s.pendingRemoteICEQueue...)
+	s.pendingRemoteICEQueue = nil
+	s.iceMu.Unlock()
+
+	for _, candidate := range pending {
+		if err := s.pc.AddICECandidate(candidate); err != nil {
+			return fmt.Errorf("add pending ice candidate: %w", err)
+		}
+	}
+
+	return nil
 }

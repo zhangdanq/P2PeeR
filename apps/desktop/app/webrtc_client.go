@@ -12,6 +12,7 @@ import (
 	"time"
 
 	pion "github.com/pion/webrtc/v4"
+	"github.com/zth/p2peer/apps/shared/protocol"
 )
 
 const (
@@ -65,6 +66,16 @@ type webrtcSession struct {
 	pc        *pion.PeerConnection
 	controlDC *pion.DataChannel
 	catalogDC *pion.DataChannel
+
+	helloMu              sync.Mutex
+	controlHelloSent     bool
+	controlHelloReceived bool
+	controlHelloOnce     sync.Once
+	controlHelloDone     chan struct{}
+
+	iceMu                 sync.Mutex
+	remoteDescriptionSet  bool
+	pendingRemoteICEQueue []pion.ICECandidateInit
 }
 
 type signalMessage struct {
@@ -140,10 +151,11 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 	}
 
 	session := &webrtcSession{
-		nodeID:    nodeID,
-		sessionID: c.newSessionID(nodeID),
-		conn:      conn,
-		pc:        pc,
+		nodeID:           nodeID,
+		sessionID:        c.newSessionID(nodeID),
+		conn:             conn,
+		pc:               pc,
+		controlHelloDone: make(chan struct{}),
 	}
 
 	c.setState(connectionStateSignaling)
@@ -155,6 +167,7 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 		return nil, fmt.Errorf("create control data channel: %w", err)
 	}
 	session.controlDC = controlDC
+	c.bindControlDataChannel(session, controlDC)
 
 	catalogDC, err := pc.CreateDataChannel(catalogDataChannelLabel, nil)
 	if err != nil {
@@ -211,6 +224,23 @@ func (c *WebRTCClient) State() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.state
+}
+
+func (c *WebRTCClient) WaitForControlHello(ctx context.Context) error {
+	session := c.currentSession()
+	if session == nil {
+		return errors.New("webrtc session is not ready")
+	}
+	if session.controlHelloCompleted() {
+		return nil
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-session.controlHelloDone:
+		return nil
+	}
 }
 
 func (c *WebRTCClient) bindPeerConnectionCallbacks(session *webrtcSession) {
@@ -280,6 +310,9 @@ func (c *WebRTCClient) handleSignalMessage(session *webrtcSession, msg signalMes
 		}); err != nil {
 			return fmt.Errorf("set remote description: %w", err)
 		}
+		if err := session.markRemoteDescriptionReady(); err != nil {
+			return err
+		}
 		c.setState(connectionStateConnecting)
 		return nil
 	case "webrtc.ice_candidate":
@@ -290,8 +323,8 @@ func (c *WebRTCClient) handleSignalMessage(session *webrtcSession, msg signalMes
 		if strings.TrimSpace(candidate.Candidate) == "" {
 			return errors.New("ice candidate is required")
 		}
-		if err := session.pc.AddICECandidate(candidate); err != nil {
-			return fmt.Errorf("add ice candidate: %w", err)
+		if err := session.addRemoteICECandidate(candidate); err != nil {
+			return err
 		}
 		return nil
 	case "webrtc.error":
@@ -299,6 +332,59 @@ func (c *WebRTCClient) handleSignalMessage(session *webrtcSession, msg signalMes
 			return errors.New("remote webrtc error")
 		}
 		return errors.New(msg.Body)
+	default:
+		return nil
+	}
+}
+
+func (c *WebRTCClient) bindControlDataChannel(session *webrtcSession, dc *pion.DataChannel) {
+	dc.OnOpen(func() {
+		if err := c.sendControlHello(session, dc); err != nil {
+			c.failSession(session)
+		}
+	})
+
+	dc.OnMessage(func(msg pion.DataChannelMessage) {
+		if err := c.handleControlMessage(session, msg.Data); err != nil {
+			c.failSession(session)
+		}
+	})
+}
+
+func (c *WebRTCClient) sendControlHello(session *webrtcSession, dc *pion.DataChannel) error {
+	raw, err := protocol.Encode(protocol.NewEnvelope(protocol.ControlHelloType, "", protocol.ControlHelloPayload{
+		Role:            protocol.ControlRoleDesktop,
+		ProtocolVersion: protocol.ProtocolVersion,
+		PeerID:          c.peerID,
+	}))
+	if err != nil {
+		return fmt.Errorf("encode control hello: %w", err)
+	}
+	if err := dc.Send(raw); err != nil {
+		return fmt.Errorf("send control hello: %w", err)
+	}
+
+	session.markControlHelloSent()
+	return nil
+}
+
+func (c *WebRTCClient) handleControlMessage(session *webrtcSession, raw []byte) error {
+	msg, err := protocol.Decode(raw)
+	if err != nil {
+		return fmt.Errorf("decode control message: %w", err)
+	}
+
+	switch msg.Type {
+	case protocol.ControlHelloType:
+		var payload protocol.ControlHelloPayload
+		if err := msg.DecodePayload(&payload); err != nil {
+			return fmt.Errorf("decode control hello payload: %w", err)
+		}
+		if payload.ProtocolVersion != protocol.ProtocolVersion {
+			return fmt.Errorf("control protocol version mismatch: remote=%d local=%d", payload.ProtocolVersion, protocol.ProtocolVersion)
+		}
+		session.markControlHelloReceived()
+		return nil
 	default:
 		return nil
 	}
@@ -326,6 +412,12 @@ func (c *WebRTCClient) swapSession(next *webrtcSession) {
 	if prev != nil && prev != next {
 		closeSession(prev)
 	}
+}
+
+func (c *WebRTCClient) currentSession() *webrtcSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.session
 }
 
 func (c *WebRTCClient) clearSession(target *webrtcSession) {
@@ -380,6 +472,68 @@ func defaultSessionID(nodeID string) string {
 		nodeID = "node"
 	}
 	return fmt.Sprintf("%s-%d", nodeID, time.Now().UnixNano())
+}
+
+func (s *webrtcSession) markControlHelloSent() {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+
+	s.controlHelloSent = true
+	s.finishControlHelloLocked()
+}
+
+func (s *webrtcSession) markControlHelloReceived() {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+
+	s.controlHelloReceived = true
+	s.finishControlHelloLocked()
+}
+
+func (s *webrtcSession) finishControlHelloLocked() {
+	if !s.controlHelloSent || !s.controlHelloReceived {
+		return
+	}
+	s.controlHelloOnce.Do(func() {
+		close(s.controlHelloDone)
+	})
+}
+
+func (s *webrtcSession) controlHelloCompleted() bool {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+	return s.controlHelloSent && s.controlHelloReceived
+}
+
+func (s *webrtcSession) addRemoteICECandidate(candidate pion.ICECandidateInit) error {
+	s.iceMu.Lock()
+	if !s.remoteDescriptionSet {
+		s.pendingRemoteICEQueue = append(s.pendingRemoteICEQueue, candidate)
+		s.iceMu.Unlock()
+		return nil
+	}
+	s.iceMu.Unlock()
+
+	if err := s.pc.AddICECandidate(candidate); err != nil {
+		return fmt.Errorf("add ice candidate: %w", err)
+	}
+	return nil
+}
+
+func (s *webrtcSession) markRemoteDescriptionReady() error {
+	s.iceMu.Lock()
+	s.remoteDescriptionSet = true
+	pending := append([]pion.ICECandidateInit(nil), s.pendingRemoteICEQueue...)
+	s.pendingRemoteICEQueue = nil
+	s.iceMu.Unlock()
+
+	for _, candidate := range pending {
+		if err := s.pc.AddICECandidate(candidate); err != nil {
+			return fmt.Errorf("add pending ice candidate: %w", err)
+		}
+	}
+
+	return nil
 }
 
 func (c *HTTPControlPlaneClient) OpenSignalChannel(ctx context.Context, token string) (signalConn, error) {
