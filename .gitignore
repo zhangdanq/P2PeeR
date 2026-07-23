@@ -23,3 +23,6 @@ apps/desktop/build/
 # logs and temp
 *.log
 tmp/
+
+# local deployment secrets
+.deploy/control-plane.yaml

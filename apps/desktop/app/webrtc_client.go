@@ -13,6 +13,7 @@ import (
 
 	pion "github.com/pion/webrtc/v4"
 	"github.com/zth/p2peer/apps/shared/protocol"
+	"github.com/zth/p2peer/apps/shared/webrtcconfig"
 )
 
 const (
@@ -132,6 +133,15 @@ func WithPeerConnectionFactory(factory peerConnectionFactory) WebRTCClientOption
 	return func(c *WebRTCClient) {
 		if factory != nil {
 			c.newPeerConnection = factory
+		}
+	}
+}
+
+func WithICEServers(urls []string) WebRTCClientOption {
+	configuration := webrtcconfig.Configuration(urls)
+	return func(c *WebRTCClient) {
+		c.newPeerConnection = func() (*pion.PeerConnection, error) {
+			return pion.NewPeerConnection(configuration)
 		}
 	}
 }

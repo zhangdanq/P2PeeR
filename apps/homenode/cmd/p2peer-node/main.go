@@ -26,7 +26,11 @@ func main() {
 	defer stop()
 
 	client := control.NewClient(cfg.ControlPlane.BaseURL, nil)
-	manager, err := homewebrtc.NewManager(cfg.Node.ID, homewebrtc.WithCatalogRoot(cfg.Media.Root))
+	manager, err := homewebrtc.NewManager(
+		cfg.Node.ID,
+		homewebrtc.WithCatalogRoot(cfg.Media.Root),
+		homewebrtc.WithICEServers(cfg.WebRTC.ICEServers),
+	)
 	if err != nil {
 		log.Fatal(err)
 	}

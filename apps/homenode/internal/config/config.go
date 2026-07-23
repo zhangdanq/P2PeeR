@@ -12,6 +12,7 @@ type HomeNodeConfig struct {
 	Node         NodeConfig         `yaml:"node"`
 	ControlPlane ControlPlaneConfig `yaml:"control_plane"`
 	Media        MediaConfig        `yaml:"media"`
+	WebRTC       WebRTCConfig       `yaml:"webrtc"`
 }
 
 type NodeConfig struct {
@@ -26,6 +27,10 @@ type ControlPlaneConfig struct {
 
 type MediaConfig struct {
 	Root string `yaml:"root"`
+}
+
+type WebRTCConfig struct {
+	ICEServers []string `yaml:"ice_servers"`
 }
 
 func LoadHomeNodeConfig(r io.Reader) (*HomeNodeConfig, error) {

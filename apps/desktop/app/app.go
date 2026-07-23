@@ -84,6 +84,18 @@ func WithWebRTCFactory(factory func() WebRTCSessionStarter) AppOption {
 	}
 }
 
+func WithWebRTCICEServers(urls []string) AppOption {
+	return func(a *App) {
+		signalOpener, ok := a.client.(signalChannelOpener)
+		if !ok {
+			return
+		}
+		a.webrtcFactory = func() WebRTCSessionStarter {
+			return NewWebRTCClient(defaultPeerID, signalOpener, WithICEServers(urls))
+		}
+	}
+}
+
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 }

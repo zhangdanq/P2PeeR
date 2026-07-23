@@ -6,6 +6,7 @@ import (
 	"os"
 
 	desktopapp "github.com/zth/p2peer/apps/desktop/app"
+	"github.com/zth/p2peer/apps/shared/webrtcconfig"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
@@ -20,7 +21,11 @@ func main() {
 		controlPlaneURL = "http://127.0.0.1:18080"
 	}
 
-	application := desktopapp.New(desktopapp.NewHTTPControlPlaneClient(controlPlaneURL))
+	iceServers := webrtcconfig.ParseURLs(os.Getenv("P2PEER_ICE_SERVERS"))
+	application := desktopapp.New(
+		desktopapp.NewHTTPControlPlaneClient(controlPlaneURL),
+		desktopapp.WithWebRTCICEServers(iceServers),
+	)
 
 	err := wails.Run(&options.App{
 		Title:     "P2PeeR",

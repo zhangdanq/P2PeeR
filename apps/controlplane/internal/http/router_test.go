@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/zth/p2peer/apps/controlplane/internal/auth"
 	"github.com/zth/p2peer/apps/controlplane/internal/nodes"
 	"github.com/zth/p2peer/apps/controlplane/internal/session"
@@ -115,6 +117,21 @@ func TestRouter_SignalRouteRequiresPeerIdentifier(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %q", rec.Code, rec.Body.String())
 	}
+}
+
+func TestRouter_SignalRouteUpgradesWebSocket(t *testing.T) {
+	server := httptest.NewServer(newTestRouter())
+	defer server.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/signal?peer_id=desktop-test"
+	conn, response, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if response != nil {
+		defer response.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial signaling websocket: %v", err)
+	}
+	defer conn.Close()
 }
 
 func newTestRouter() http.Handler {

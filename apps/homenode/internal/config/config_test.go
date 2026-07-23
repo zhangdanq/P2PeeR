@@ -15,6 +15,9 @@ control_plane:
   base_url: "http://127.0.0.1:18080"
 media:
   root: "./sample-media"
+webrtc:
+  ice_servers:
+    - "stun:49.232.132.184:3478"
 `
 
 	cfg, err := LoadHomeNodeConfig(strings.NewReader(raw))
@@ -29,6 +32,9 @@ media:
 	}
 	if cfg.Media.Root != "./sample-media" {
 		t.Fatalf("unexpected media root: %s", cfg.Media.Root)
+	}
+	if len(cfg.WebRTC.ICEServers) != 1 || cfg.WebRTC.ICEServers[0] != "stun:49.232.132.184:3478" {
+		t.Fatalf("unexpected ICE servers: %#v", cfg.WebRTC.ICEServers)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	pion "github.com/pion/webrtc/v4"
 	"github.com/zth/p2peer/apps/homenode/internal/catalog"
 	"github.com/zth/p2peer/apps/shared/protocol"
+	"github.com/zth/p2peer/apps/shared/webrtcconfig"
 )
 
 const (
@@ -29,6 +30,7 @@ type Manager struct {
 	sessions    map[string]*session
 	iceSink     func(sessionID string, candidateJSON string)
 	catalogList catalogLister
+	configuration pion.Configuration
 }
 
 type session struct {
@@ -90,6 +92,12 @@ func WithCatalogRoot(root string) ManagerOption {
 			}
 			return items, nil
 		}
+	}
+}
+
+func WithICEServers(urls []string) ManagerOption {
+	return func(m *Manager) {
+		m.configuration = webrtcconfig.Configuration(urls)
 	}
 }
 
@@ -197,7 +205,7 @@ func (m *Manager) ensureSession(sessionID string) (*session, error) {
 		return existing, nil
 	}
 
-	pc, err := pion.NewPeerConnection(pion.Configuration{})
+	pc, err := pion.NewPeerConnection(m.configuration)
 	if err != nil {
 		return nil, fmt.Errorf("create peer connection: %w", err)
 	}
