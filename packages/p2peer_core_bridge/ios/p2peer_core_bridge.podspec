@@ -14,9 +14,9 @@ Bridges Flutter to the versioned P2PeeR Core XCFramework on iOS.
   s.author           = { 'P2PeeR' => '2234910774@qq.com' }
   s.source           = { :path => '.' }
   s.source_files = 'p2peer_core_bridge/Sources/p2peer_core_bridge/**/*'
-  s.vendored_frameworks = 'Frameworks/Mobilecore.xcframework'
+  s.vendored_frameworks = 'p2peer_core_bridge/Frameworks/Mobilecore.xcframework'
   s.dependency 'Flutter'
-  s.platform = :ios, '13.0'
+  s.platform = :ios, '15.0'
 
   # Flutter.framework does not contain a i386 slice.
   s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES', 'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386' }

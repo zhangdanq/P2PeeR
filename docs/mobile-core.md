@@ -12,9 +12,17 @@ does not change when Core internals are updated.
 ./scripts/build-mobile-core.sh android
 ```
 
-iOS requires full Xcode. Android requires an Android SDK and NDK supported by
-Go Mobile. Generated XCFramework/AAR files are build artifacts and are not
-committed.
+iOS requires full Xcode and targets iOS 15 or newer. Android requires an Android
+SDK and NDK supported by Go Mobile. Generated XCFramework/AAR files are build
+artifacts and are not committed.
+
+If Xcode is installed somewhere other than `/Applications/Xcode.app`, select it
+for the build without changing the system-wide developer directory:
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode-beta.app/Contents/Developer \
+  ./scripts/build-mobile-core.sh ios
+```
 
 ## Run the iOS application
 
@@ -28,3 +36,9 @@ flutter run -d ios \
 
 The control-plane URL defaults to `http://49.232.132.184:18080` and can be
 changed in the advanced settings on the login screen.
+
+To verify a device build before configuring Apple code signing:
+
+```bash
+flutter build ios --no-codesign
+```

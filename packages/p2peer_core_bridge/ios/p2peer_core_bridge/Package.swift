@@ -6,7 +6,7 @@ import PackageDescription
 let package = Package(
     name: "p2peer_core_bridge",
     platforms: [
-        .iOS("13.0")
+        .iOS("15.0")
     ],
     products: [
         .library(name: "p2peer-core-bridge", targets: ["p2peer_core_bridge"])
@@ -17,7 +17,7 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "Mobilecore",
-            path: "../Frameworks/Mobilecore.xcframework"
+            path: "Frameworks/Mobilecore.xcframework"
         ),
         .target(
             name: "p2peer_core_bridge",

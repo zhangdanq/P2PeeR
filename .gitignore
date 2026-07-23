@@ -28,4 +28,5 @@ tmp/
 .deploy/control-plane.yaml
 .tools/
 packages/p2peer_core_bridge/ios/Frameworks/
+packages/p2peer_core_bridge/ios/p2peer_core_bridge/Frameworks/
 packages/p2peer_core_bridge/android/libs/*.aar
