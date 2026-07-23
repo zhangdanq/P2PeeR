@@ -26,3 +26,6 @@ tmp/
 
 # local deployment secrets
 .deploy/control-plane.yaml
+.tools/
+packages/p2peer_core_bridge/ios/Frameworks/
+packages/p2peer_core_bridge/android/libs/*.aar

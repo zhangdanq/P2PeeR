@@ -138,7 +138,11 @@ func WithPeerConnectionFactory(factory peerConnectionFactory) WebRTCClientOption
 }
 
 func WithICEServers(urls []string) WebRTCClientOption {
-	configuration := webrtcconfig.Configuration(urls)
+	return WithICEConfig(webrtcconfig.ICEConfig{ICEServers: urls})
+}
+
+func WithICEConfig(config webrtcconfig.ICEConfig) WebRTCClientOption {
+	configuration := webrtcconfig.ConfigurationFromICEConfig(config)
 	return func(c *WebRTCClient) {
 		c.newPeerConnection = func() (*pion.PeerConnection, error) {
 			return pion.NewPeerConnection(configuration)

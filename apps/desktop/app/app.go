@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/zth/p2peer/apps/shared/protocol"
+	"github.com/zth/p2peer/apps/shared/webrtcconfig"
 )
 
 const defaultPeerID = "desktop-app"
@@ -85,13 +86,23 @@ func WithWebRTCFactory(factory func() WebRTCSessionStarter) AppOption {
 }
 
 func WithWebRTCICEServers(urls []string) AppOption {
+	return WithWebRTCConfiguration(defaultPeerID, webrtcconfig.ICEConfig{ICEServers: urls})
+}
+
+// WithWebRTCConfiguration keeps platform clients on a stable App API while
+// the core owns all Pion and ICE/TURN implementation details.
+func WithWebRTCConfiguration(peerID string, config webrtcconfig.ICEConfig) AppOption {
 	return func(a *App) {
 		signalOpener, ok := a.client.(signalChannelOpener)
 		if !ok {
 			return
 		}
+		peerID = strings.TrimSpace(peerID)
+		if peerID == "" {
+			peerID = defaultPeerID
+		}
 		a.webrtcFactory = func() WebRTCSessionStarter {
-			return NewWebRTCClient(defaultPeerID, signalOpener, WithICEServers(urls))
+			return NewWebRTCClient(peerID, signalOpener, WithICEConfig(config))
 		}
 	}
 }
@@ -197,13 +208,21 @@ type HTTPControlPlaneClient struct {
 }
 
 func NewHTTPControlPlaneClient(baseURL string) *HTTPControlPlaneClient {
+	return NewHTTPControlPlaneClientWithPeerID(baseURL, defaultPeerID)
+}
+
+func NewHTTPControlPlaneClientWithPeerID(baseURL, peerID string) *HTTPControlPlaneClient {
+	peerID = strings.TrimSpace(peerID)
+	if peerID == "" {
+		peerID = defaultPeerID
+	}
 	return &HTTPControlPlaneClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
 			Timeout: 5 * time.Second,
 		},
 		dialer: websocket.DefaultDialer,
-		peerID: defaultPeerID,
+		peerID: peerID,
 	}
 }
 
