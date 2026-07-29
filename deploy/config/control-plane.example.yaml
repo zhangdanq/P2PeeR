@@ -1,0 +1,14 @@
+# P2PeeR 控制面配置
+# 部署到公网服务器，负责节点注册、信令交换、会话管理
+
+http:
+  addr: ":18080"
+
+jwt:
+  # 生产环境必须修改此密钥，建议使用随机字符串
+  # 可用命令生成: openssl rand -hex 32
+  secret: "CHANGE_ME_TO_RANDOM_SECRET"
+
+auth:
+  # bcrypt 密码哈希的持久化位置；真实文件不应提交到 Git。
+  users_file: "/home/USER/services/p2peer-control/config/users.json"

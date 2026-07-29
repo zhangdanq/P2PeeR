@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# editors and local tooling
+.idea/
+.vscode/
+.superpowers/
+.worktrees/
+
+# Go
+bin/
+dist/
+build/
+coverage.out
+*.test
+*.out
+
+# desktop/frontend
+node_modules/
+apps/desktop/frontend/dist/
+apps/desktop/frontend/package.json.md5
+apps/desktop/frontend/wailsjs/
+apps/desktop/build/
+
+# logs and temp
+*.log
+tmp/

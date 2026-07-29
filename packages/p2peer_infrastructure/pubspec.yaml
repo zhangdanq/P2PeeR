@@ -1,0 +1,25 @@
+name: p2peer_infrastructure
+description: P2PeeR adapters for HTTP, WebRTC, files, and SSH.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.12.2
+
+# Add regular dependencies here.
+dependencies:
+  flutter:
+    sdk: flutter
+  crypto: ^3.0.7
+  dartssh2: ^2.18.0
+  flutter_webrtc: ^1.5.2
+  http: ^1.5.0
+  p2peer_core:
+    path: ../p2peer_core
+  p2peer_protocol:
+    path: ../p2peer_protocol
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter

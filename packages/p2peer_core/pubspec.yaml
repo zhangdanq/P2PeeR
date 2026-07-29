@@ -1,0 +1,14 @@
+name: p2peer_core
+description: Platform-independent P2PeeR use cases and ports.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.12.2
+
+# Add regular dependencies here.
+dependencies: {}
+
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.6

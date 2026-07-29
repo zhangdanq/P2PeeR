@@ -1,0 +1,12 @@
+node:
+  id: "node-192-168-112-94"
+  name: "p2peer-home-node"
+  runtime: "linux"
+control_plane:
+  base_url: "http://49.232.132.184:18080"
+share:
+  name: "家庭共享目录"
+  root: "/home/z/p2peer-share"
+webrtc:
+  ice_servers:
+    - "stun:49.232.132.184:3478"

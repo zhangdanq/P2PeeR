@@ -1,0 +1,19 @@
+[Unit]
+Description=P2PeeR Control Plane
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/services/p2peer-control/current
+ExecStart=%h/services/p2peer-control/current/p2peer-control -config %h/services/p2peer-control/config/control-plane.yaml
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

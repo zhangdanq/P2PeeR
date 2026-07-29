@@ -1,0 +1,19 @@
+[Unit]
+Description=P2PeeR Self-hosted STUN Server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/services/p2peer-stun/current
+ExecStart=%h/services/p2peer-stun/current/p2peer-stun -listen :3478
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

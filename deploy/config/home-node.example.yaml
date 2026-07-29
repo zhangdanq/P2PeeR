@@ -1,0 +1,29 @@
+# P2PeeR 家庭节点配置
+# 部署到需要远程访问的设备上
+
+node:
+  # 节点唯一ID，建议使用主机名或自定义标识
+  id: "home-node-001"
+  # 节点显示名称
+  name: "我的家庭节点"
+  # 运行环境标识: linux / wsl / darwin
+  runtime: "linux"
+
+control_plane:
+  # 公网控制面地址，部署后替换为实际IP
+  base_url: "http://YOUR_SERVER_IP:18080"
+
+share:
+  # 共享目录名称（显示用）
+  name: "家庭共享目录"
+  # 共享目录绝对路径
+  root: "/home/USER/p2peer-share"
+
+webrtc:
+  # ICE 服务器列表，STUN用于NAT穿透，TURN用于穿透失败时的中继
+  ice_servers:
+    - "stun:YOUR_SERVER_IP:3478"
+    - "turn:YOUR_SERVER_IP:3479"
+  # TURN 认证凭据（需与服务器配置一致）
+  turn_username: "p2peer"
+  turn_credential: "CHANGE_ME_TURN_PASSWORD"

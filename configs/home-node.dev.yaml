@@ -1,0 +1,9 @@
+node:
+  id: "node-dev-001"
+  name: "home-node-dev"
+  runtime: "wsl"
+control_plane:
+  base_url: "http://127.0.0.1:18080"
+share:
+  name: "开发共享目录"
+  root: "./sample-media"
