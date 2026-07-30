@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"embed"
 	"log"
 	"os"
 	"path/filepath"
@@ -14,9 +13,6 @@ import (
 	desktopapp "github.com/zth/p2peer/apps/desktop/app"
 	"github.com/zth/p2peer/apps/shared/webrtcconfig"
 )
-
-//go:embed all:frontend/dist
-var assets embed.FS
 
 func main() {
 	controlPlaneURL := os.Getenv("P2PEER_CONTROLPLANE_URL")
