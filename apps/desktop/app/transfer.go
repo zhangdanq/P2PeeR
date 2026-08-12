@@ -109,6 +109,7 @@ type desktopTransfer struct {
 	accepted         bool
 	state            string
 	terminal         bool
+	stopRequested    bool
 	bytesDone        int64
 	speedBPS         float64
 	sourceFile       *os.File
@@ -299,6 +300,11 @@ func (c *transferClient) upload(ctx context.Context, localPath, remoteName strin
 		if result, resolved := tr.resolvedResult(); resolved {
 			return result.update, result.err
 		}
+		if errors.Is(err, errTransferStopped) {
+			<-tr.doneCh
+			result := tr.currentResult()
+			return result.update, result.err
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			_ = c.cancelWithError(tr.id, err, err.Error(), true)
 		} else {
@@ -363,6 +369,7 @@ func (c *transferClient) cancelWithError(id string, resultErr error, reason stri
 	if err != nil {
 		return err
 	}
+	tr.requestStop()
 	_, _ = c.finishTransfer(
 		tr,
 		resultErr,
@@ -395,6 +402,7 @@ func (c *transferClient) closeWithError(err error) {
 	c.mu.Unlock()
 
 	if tr != nil {
+		tr.requestStop()
 		_, _ = c.finishTransfer(tr, err, transferStateCancelled, err.Error(), true, false, nil)
 	}
 	c.inboundOnce.Do(func() {
@@ -1013,8 +1021,15 @@ func (c *transferClient) canSendLocked(tr *desktopTransfer) bool {
 	}
 	tr.mu.Lock()
 	terminal := tr.terminal
+	stopRequested := tr.stopRequested
 	tr.mu.Unlock()
-	return !terminal
+	return !terminal && !stopRequested
+}
+
+func (tr *desktopTransfer) requestStop() {
+	tr.mu.Lock()
+	tr.stopRequested = true
+	tr.mu.Unlock()
 }
 
 func (c *transferClient) sendEnvelopeLocked(msg protocol.Envelope) error {
