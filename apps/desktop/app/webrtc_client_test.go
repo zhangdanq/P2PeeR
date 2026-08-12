@@ -22,6 +22,29 @@ type fakeSignalOpener struct {
 	token string
 }
 
+type failingSignalOpener struct {
+	mu    sync.Mutex
+	calls int
+	seen  chan struct{}
+}
+
+func (f *failingSignalOpener) OpenSignalChannel(context.Context, string) (signalConn, error) {
+	f.mu.Lock()
+	f.calls++
+	f.mu.Unlock()
+	select {
+	case f.seen <- struct{}{}:
+	default:
+	}
+	return nil, errors.New("network unavailable")
+}
+
+func (f *failingSignalOpener) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
 func (f *fakeSignalOpener) OpenSignalChannel(_ context.Context, token string) (signalConn, error) {
 	f.token = token
 	return f.conn, f.err
@@ -580,6 +603,134 @@ func TestWebRTCConnectionStateCallbackQueuesTeardownWithoutBlocking(t *testing.T
 	}
 }
 
+func TestWebRTCDisconnectedGraceAllowsSameSessionToRecover(t *testing.T) {
+	client, session, _ := newTransferTestSession()
+	client.disconnectGrace = 20 * time.Millisecond
+	defer client.failSession(session)
+
+	client.handlePeerConnectionState(session, pion.PeerConnectionStateDisconnected)
+	if got := client.State(); got != connectionStateReconnecting {
+		t.Fatalf("state after disconnect = %s", got)
+	}
+	client.handlePeerConnectionState(session, pion.PeerConnectionStateConnected)
+
+	time.Sleep(40 * time.Millisecond)
+	if client.currentSession() != session {
+		t.Fatal("recovered session was torn down after grace timer cancellation")
+	}
+	if got := client.State(); got != connectionStateConnected {
+		t.Fatalf("state after recovery = %s", got)
+	}
+}
+
+func TestWebRTCDisconnectedGraceExpiresAndFailsSession(t *testing.T) {
+	client, session, _ := newTransferTestSession()
+	client.disconnectGrace = 5 * time.Millisecond
+	defer client.Close()
+
+	client.handlePeerConnectionState(session, pion.PeerConnectionStateDisconnected)
+	select {
+	case <-session.doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("disconnected session was not torn down after grace expired")
+	}
+	if client.currentSession() != nil {
+		t.Fatal("expired disconnected session remained current")
+	}
+	if got := client.State(); got != connectionStateReconnecting {
+		t.Fatalf("state after disconnect grace expired = %s", got)
+	}
+}
+
+func TestSignalChannelEOFDoesNotCloseEstablishedP2PSession(t *testing.T) {
+	client, session, _ := newTransferTestSession()
+	session.conn = &fakeSignalConn{closed: true}
+	session.markControlHelloSent()
+	session.markControlHelloReceived()
+	defer client.failSession(session)
+
+	done := make(chan struct{})
+	go func() {
+		client.readSignalLoop(session)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("signal reader did not return after EOF")
+	}
+
+	if client.currentSession() != session {
+		t.Fatal("established P2P session was closed with signaling channel")
+	}
+	select {
+	case <-session.doneCh:
+		t.Fatal("established P2P session was marked finished")
+	default:
+	}
+}
+
+func TestSignalChannelEOFBeforeControlHelloFailsSession(t *testing.T) {
+	client, session, _ := newTransferTestSession()
+	session.conn = &fakeSignalConn{closed: true}
+	defer client.Close()
+
+	client.readSignalLoop(session)
+	select {
+	case <-session.doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("pre-handshake signal EOF did not fail the session")
+	}
+	if client.currentSession() != nil {
+		t.Fatal("failed pre-handshake session remained current")
+	}
+}
+
+func TestFailedWebRTCSessionStartsBackoffReconnectLoop(t *testing.T) {
+	client, session, _ := newTransferTestSession()
+	opener := &failingSignalOpener{seen: make(chan struct{}, 8)}
+	client.signalOpener = opener
+	client.reconnectInitialDelay = time.Millisecond
+	client.reconnectMaximumDelay = 2 * time.Millisecond
+	client.reconnectAttemptTimeout = 20 * time.Millisecond
+	client.reconnectMu.Lock()
+	client.reconnectGeneration = 1
+	client.reconnectToken = "token-1"
+	client.reconnectNodeID = "node-1"
+	client.reconnectMu.Unlock()
+	session.generation = 1
+
+	client.handlePeerConnectionState(session, pion.PeerConnectionStateFailed)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-opener.seen:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for reconnect attempt %d", i+1)
+		}
+	}
+	if opener.Calls() < 2 {
+		t.Fatalf("reconnect calls = %d", opener.Calls())
+	}
+	deadline := time.Now().Add(100 * time.Millisecond)
+	for client.State() != connectionStateReconnecting && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := client.State(); got != connectionStateReconnecting {
+		t.Fatalf("state during reconnect loop = %s", got)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	callsAfterClose := opener.Calls()
+	time.Sleep(10 * time.Millisecond)
+	if got := opener.Calls(); got != callsAfterClose {
+		t.Fatalf("reconnect continued after Close: before=%d after=%d", callsAfterClose, got)
+	}
+	if got := client.State(); got != connectionStateIdle {
+		t.Fatalf("state after Close = %s", got)
+	}
+}
+
 func newTransferTestSession() (*WebRTCClient, *webrtcSession, *fakeTransferChannel) {
 	dc := newFakeTransferChannel()
 	transfer := newTransferClient(dc)
@@ -591,6 +742,7 @@ func newTransferTestSession() (*WebRTCClient, *webrtcSession, *fakeTransferChann
 		sshOpenDone:      make(chan struct{}),
 		doneCh:           make(chan struct{}),
 		teardownCh:       make(chan sessionTeardownRequest, 1),
+		teardownStop:     make(chan struct{}),
 		teardownDone:     make(chan struct{}),
 		transfer:         transfer,
 	}

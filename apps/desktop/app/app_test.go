@@ -83,8 +83,10 @@ type fakeWebRTCSession struct {
 	startNodeID  string
 	requestPath  string
 
-	startCalls   int
-	requestCalls []catalogCall
+	startCalls       int
+	requestCalls     []catalogCall
+	startHasDeadline bool
+	startDeadline    time.Time
 
 	uploadCalls          int
 	uploadLocalPath      string
@@ -115,6 +117,8 @@ type fakeWebRTCSession struct {
 	sshUpdates    []SSHTunnelInfo
 	sshStopCalls  int
 	sshStopErr    error
+	closeCalls    int
+	closeErr      error
 }
 
 type catalogCall struct {
@@ -144,11 +148,12 @@ type emittedEvent struct {
 	data []any
 }
 
-func (f *fakeWebRTCSession) StartSession(_ context.Context, _ string, nodeID string) (*ConnectResult, error) {
+func (f *fakeWebRTCSession) StartSession(ctx context.Context, _ string, nodeID string) (*ConnectResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startCalls++
 	f.startNodeID = nodeID
+	f.startDeadline, f.startHasDeadline = ctx.Deadline()
 	return f.startResult, nil
 }
 
@@ -164,6 +169,13 @@ func (f *fakeWebRTCSession) RequestCatalog(ctx context.Context, path string) ([]
 
 func (f *fakeWebRTCSession) State() string {
 	return f.state
+}
+
+func (f *fakeWebRTCSession) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closeCalls++
+	return f.closeErr
 }
 
 func (f *fakeWebRTCSession) UploadFile(ctx context.Context, localPath, remoteName string, progress TransferProgress) (*TransferUpdate, error) {
@@ -360,6 +372,10 @@ func TestApp_ConnectNodeLoadsRealCatalogAfterSessionStarts(t *testing.T) {
 	if session.startNodeID != "node-dev-001" {
 		t.Fatalf("start node id = %s", session.startNodeID)
 	}
+	if !session.startHasDeadline {
+		t.Fatal("expected connection attempt deadline")
+	}
+	assertApproxDuration(t, time.Until(session.startDeadline), connectRequestTimeout)
 	if session.requestPath != "/" {
 		t.Fatalf("request path = %s", session.requestPath)
 	}
@@ -377,6 +393,58 @@ func TestApp_ConnectNodeLoadsRealCatalogAfterSessionStarts(t *testing.T) {
 	}
 	if result.Message == "" {
 		t.Fatal("expected catalog ready message")
+	}
+}
+
+func TestApp_ConnectNodeClosesPreviousSessionAndShutdownClosesCurrent(t *testing.T) {
+	first := &fakeWebRTCSession{
+		startResult: &ConnectResult{NodeID: "node-1", Status: connectionStateAwaitingAnswer},
+		state:       connectionStateCatalogReady,
+	}
+	second := &fakeWebRTCSession{
+		startResult: &ConnectResult{NodeID: "node-2", Status: connectionStateAwaitingAnswer},
+		state:       connectionStateCatalogReady,
+	}
+	sessions := []*fakeWebRTCSession{first, second}
+	factoryCall := 0
+	a := New(
+		&fakeControlPlane{},
+		WithWebRTCFactory(func() WebRTCSessionStarter {
+			session := sessions[factoryCall]
+			factoryCall++
+			return session
+		}),
+	)
+	if _, err := a.Login("alice", "passw0rd"); err != nil {
+		t.Fatalf("Login() error = %v", err)
+	}
+	if _, err := a.ConnectNode("node-1"); err != nil {
+		t.Fatalf("first ConnectNode() error = %v", err)
+	}
+	if _, err := a.ConnectNode("node-2"); err != nil {
+		t.Fatalf("second ConnectNode() error = %v", err)
+	}
+	if first.closeCalls != 1 {
+		t.Fatalf("first session close calls = %d", first.closeCalls)
+	}
+	if second.closeCalls != 0 {
+		t.Fatalf("second session closed before shutdown: %d", second.closeCalls)
+	}
+
+	a.Shutdown(context.Background())
+	if second.closeCalls != 1 {
+		t.Fatalf("current session close calls after shutdown = %d", second.closeCalls)
+	}
+}
+
+func TestHTTPControlPlaneClientsUseUniquePeerIDs(t *testing.T) {
+	first := NewHTTPControlPlaneClient("http://127.0.0.1:18080")
+	second := NewHTTPControlPlaneClient("http://127.0.0.1:18080")
+	if first.SignalPeerID() == "" || second.SignalPeerID() == "" {
+		t.Fatal("expected non-empty peer ids")
+	}
+	if first.SignalPeerID() == second.SignalPeerID() {
+		t.Fatalf("desktop instances reused peer id %q", first.SignalPeerID())
 	}
 }
 

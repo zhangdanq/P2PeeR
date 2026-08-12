@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	pion "github.com/pion/webrtc/v4"
 	"github.com/zth/p2peer/apps/shared/protocol"
 	"github.com/zth/p2peer/apps/shared/webrtcconfig"
@@ -22,6 +24,7 @@ const (
 	connectionStateOffering       = "offering"
 	connectionStateAwaitingAnswer = "awaiting_answer"
 	connectionStateConnecting     = "connecting"
+	connectionStateReconnecting   = "reconnecting"
 	connectionStateConnected      = "connected"
 	connectionStateCatalogLoading = "catalog_loading"
 	connectionStateCatalogReady   = "catalog_ready"
@@ -31,12 +34,28 @@ const (
 	catalogDataChannelLabel  = "catalog"
 	transferDataChannelLabel = "transfer"
 	sshDataChannelLabel      = "ssh"
+
+	defaultDisconnectGrace  = 10 * time.Second
+	defaultReconnectDelay   = time.Second
+	maxReconnectDelay       = 30 * time.Second
+	reconnectAttemptTimeout = 20 * time.Second
+	signalPongWait          = 60 * time.Second
+	signalPingInterval      = 25 * time.Second
+	signalWriteWait         = 10 * time.Second
 )
 
 type signalConn interface {
 	ReadJSON(v any) error
 	WriteJSON(v any) error
 	Close() error
+}
+
+type websocketSignalConn interface {
+	signalConn
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+	SetPongHandler(func(string) error)
+	WriteControl(messageType int, data []byte, deadline time.Time) error
 }
 
 type signalChannelOpener interface {
@@ -68,22 +87,39 @@ type WebRTCClient struct {
 	mu      sync.RWMutex
 	state   string
 	session *webrtcSession
+
+	disconnectGrace time.Duration
+
+	reconnectMu             sync.Mutex
+	reconnectGeneration     uint64
+	reconnectRun            uint64
+	reconnectToken          string
+	reconnectNodeID         string
+	reconnectCancel         context.CancelFunc
+	reconnectInitialDelay   time.Duration
+	reconnectMaximumDelay   time.Duration
+	reconnectAttemptTimeout time.Duration
+	closed                  bool
 }
 
 // webrtcSession groups all resources that must share one session ID. The
 // per-feature "open" channels avoid racing a file/SSH/catalog request ahead of
 // its corresponding DataChannel.OnOpen callback.
 type webrtcSession struct {
-	nodeID     string
-	sessionID  string
-	conn       signalConn
-	pc         *pion.PeerConnection
-	controlDC  *pion.DataChannel
-	catalogDC  *pion.DataChannel
-	transferDC *pion.DataChannel
-	transfer   *transferClient
-	sshDC      *pion.DataChannel
-	ssh        *sshTunnelClient
+	generation     uint64
+	nodeID         string
+	sessionID      string
+	conn           signalConn
+	signalWriteMu  sync.Mutex
+	signalStop     chan struct{}
+	signalStopOnce sync.Once
+	pc             *pion.PeerConnection
+	controlDC      *pion.DataChannel
+	catalogDC      *pion.DataChannel
+	transferDC     *pion.DataChannel
+	transfer       *transferClient
+	sshDC          *pion.DataChannel
+	ssh            *sshTunnelClient
 
 	helloMu              sync.Mutex
 	controlHelloSent     bool
@@ -102,6 +138,8 @@ type webrtcSession struct {
 	doneErr          error
 	teardownOnce     sync.Once
 	teardownCh       chan sessionTeardownRequest
+	teardownStop     chan struct{}
+	teardownStopOnce sync.Once
 	teardownDone     chan struct{}
 	requestMu        sync.Mutex
 	requestSeq       int
@@ -110,11 +148,16 @@ type webrtcSession struct {
 	iceMu                 sync.Mutex
 	remoteDescriptionSet  bool
 	pendingRemoteICEQueue []pion.ICECandidateInit
+
+	disconnectMu    sync.Mutex
+	disconnectTimer *time.Timer
+	disconnectEpoch uint64
 }
 
 type sessionTeardownRequest struct {
-	err    error
-	failed bool
+	err       error
+	failed    bool
+	reconnect bool
 }
 
 type catalogResult struct {
@@ -140,13 +183,17 @@ type sessionDescriptionBody struct {
 // PeerConnection and never reuses stale ICE state.
 func NewWebRTCClient(peerID string, signalOpener signalChannelOpener, opts ...WebRTCClientOption) *WebRTCClient {
 	if strings.TrimSpace(peerID) == "" {
-		peerID = defaultPeerID
+		peerID = newDesktopPeerID()
 	}
 
 	client := &WebRTCClient{
-		peerID:       peerID,
-		signalOpener: signalOpener,
-		state:        connectionStateIdle,
+		peerID:                  peerID,
+		signalOpener:            signalOpener,
+		state:                   connectionStateIdle,
+		disconnectGrace:         defaultDisconnectGrace,
+		reconnectInitialDelay:   defaultReconnectDelay,
+		reconnectMaximumDelay:   maxReconnectDelay,
+		reconnectAttemptTimeout: reconnectAttemptTimeout,
 		newPeerConnection: func() (*pion.PeerConnection, error) {
 			return pion.NewPeerConnection(pion.Configuration{})
 		},
@@ -158,6 +205,70 @@ func NewWebRTCClient(peerID string, signalOpener signalChannelOpener, opts ...We
 	}
 
 	return client
+}
+
+// Close releases the signaling socket, PeerConnection and every feature
+// channel owned by the current session. App calls it before replacing a node
+// connection and during shutdown so old sessions cannot keep goroutines or a
+// duplicate signaling registration alive in the background.
+func (c *WebRTCClient) Close() error {
+	c.reconnectMu.Lock()
+	c.closed = true
+	c.reconnectGeneration++
+	if c.reconnectCancel != nil {
+		c.reconnectCancel()
+		c.reconnectCancel = nil
+	}
+	c.reconnectMu.Unlock()
+
+	c.mu.Lock()
+	session := c.session
+	c.session = nil
+	c.state = connectionStateIdle
+	c.mu.Unlock()
+	if session == nil {
+		return nil
+	}
+
+	err := errors.New("webrtc client closed")
+	session.finish(err)
+	session.abortCatalogRequests(err)
+	session.closeTransfer(err)
+	session.closeSSH(err)
+	closeSession(session)
+	return nil
+}
+
+// WithDisconnectGrace controls how long a transient ICE disconnection may
+// recover before the session is treated as failed. Pion can reconnect on the
+// same candidate pair after a short Wi-Fi or router interruption, so tearing
+// down immediately would turn recoverable packet loss into a permanent outage.
+func WithDisconnectGrace(grace time.Duration) WebRTCClientOption {
+	return func(c *WebRTCClient) {
+		if grace >= 0 {
+			c.disconnectGrace = grace
+		}
+	}
+}
+
+// WithReconnectPolicy is primarily useful for tests and constrained
+// deployments. Production defaults retry forever with 1-30 second backoff and
+// give each complete signaling/ICE/control-handshake attempt 20 seconds.
+func WithReconnectPolicy(initial, maximum, attemptTimeout time.Duration) WebRTCClientOption {
+	return func(c *WebRTCClient) {
+		if initial > 0 {
+			c.reconnectInitialDelay = initial
+		}
+		if maximum > 0 {
+			c.reconnectMaximumDelay = maximum
+		}
+		if c.reconnectMaximumDelay < c.reconnectInitialDelay {
+			c.reconnectMaximumDelay = c.reconnectInitialDelay
+		}
+		if attemptTimeout > 0 {
+			c.reconnectAttemptTimeout = attemptTimeout
+		}
+	}
 }
 
 func WithPeerConnectionFactory(factory peerConnectionFactory) WebRTCClientOption {
@@ -201,6 +312,17 @@ func WithSessionIDGenerator(generator sessionIDGenerator) WebRTCClientOption {
 // WebSocket, then continues receiving the node answer and trickle candidates
 // asynchronously in readSignalLoop.
 func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (*ConnectResult, error) {
+	generation, err := c.setReconnectTarget(token, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	return c.startSession(ctx, token, nodeID, generation)
+}
+
+func (c *WebRTCClient) startSession(ctx context.Context, token, nodeID string, generation uint64) (*ConnectResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if strings.TrimSpace(nodeID) == "" {
 		return nil, errors.New("node id is required")
 	}
@@ -210,21 +332,28 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 
 	conn, err := c.signalOpener.OpenSignalChannel(ctx, token)
 	if err != nil {
-		c.setState(connectionStateFailed)
+		c.setStateForGeneration(generation, connectionStateFailed)
 		return nil, fmt.Errorf("open signal channel: %w", err)
+	}
+	if err := configureSignalKeepalive(conn); err != nil {
+		_ = conn.Close()
+		c.setStateForGeneration(generation, connectionStateFailed)
+		return nil, fmt.Errorf("configure signal keepalive: %w", err)
 	}
 
 	pc, err := c.newPeerConnection()
 	if err != nil {
 		_ = conn.Close()
-		c.setState(connectionStateFailed)
+		c.setStateForGeneration(generation, connectionStateFailed)
 		return nil, fmt.Errorf("create peer connection: %w", err)
 	}
 
 	session := &webrtcSession{
+		generation:       generation,
 		nodeID:           nodeID,
 		sessionID:        c.newSessionID(nodeID),
 		conn:             conn,
+		signalStop:       make(chan struct{}),
 		pc:               pc,
 		controlHelloDone: make(chan struct{}),
 		catalogOpenDone:  make(chan struct{}),
@@ -232,11 +361,13 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 		sshOpenDone:      make(chan struct{}),
 		doneCh:           make(chan struct{}),
 		teardownCh:       make(chan sessionTeardownRequest, 1),
+		teardownStop:     make(chan struct{}),
 		teardownDone:     make(chan struct{}),
 	}
+	c.startSignalKeepalive(session)
 	c.startSessionTeardownWorker(session)
 
-	c.setState(connectionStateSignaling)
+	c.setStateForGeneration(generation, connectionStateSignaling)
 	c.bindPeerConnectionCallbacks(session)
 
 	controlDC, err := pc.CreateDataChannel(controlDataChannelLabel, nil)
@@ -273,7 +404,7 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 	session.ssh = newSSHTunnelClient(sshDC)
 	c.bindSSHDataChannel(session, sshDC)
 
-	c.setState(connectionStateOffering)
+	c.setStateForGeneration(generation, connectionStateOffering)
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		c.failSession(session)
@@ -287,7 +418,12 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 	// The offerer waits for its initial gather so older nodes receive enough
 	// candidates in SDP. The answerer deliberately does not wait; it sends its
 	// answer promptly and forwards later candidates through trickle ICE.
-	<-pion.GatheringCompletePromise(pc)
+	select {
+	case <-ctx.Done():
+		c.failSessionWithError(session, ctx.Err())
+		return nil, fmt.Errorf("gather local ICE candidates: %w", ctx.Err())
+	case <-pion.GatheringCompletePromise(pc):
+	}
 
 	local := pc.LocalDescription()
 	if local == nil || strings.TrimSpace(local.SDP) == "" {
@@ -308,9 +444,17 @@ func (c *WebRTCClient) StartSession(ctx context.Context, token, nodeID string) (
 		c.failSession(session)
 		return nil, fmt.Errorf("send webrtc offer: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		c.failSessionWithError(session, err)
+		return nil, err
+	}
+	if !c.isReconnectGenerationCurrent(generation) {
+		c.failSessionWithError(session, errors.New("webrtc connection attempt was superseded"))
+		return nil, errors.New("webrtc connection attempt was superseded")
+	}
 
 	c.swapSession(session)
-	c.setState(connectionStateAwaitingAnswer)
+	c.setStateForGeneration(generation, connectionStateAwaitingAnswer)
 	go c.readSignalLoop(session)
 
 	return &ConnectResult{
@@ -486,23 +630,49 @@ func (c *WebRTCClient) bindPeerConnectionCallbacks(session *webrtcSession) {
 
 func (c *WebRTCClient) handlePeerConnectionState(session *webrtcSession, state pion.PeerConnectionState) {
 	log.Printf("webrtc session %s peer connection state: %s", session.sessionID, state)
+	// Callbacks from a replaced session can arrive after the new session has
+	// already become current. They must never overwrite the new UI state or tear
+	// down its resources.
+	if !c.isCurrentSession(session) {
+		return
+	}
 	switch state {
 	case pion.PeerConnectionStateConnecting:
 		c.setState(connectionStateConnecting)
 	case pion.PeerConnectionStateConnected:
+		session.cancelDisconnectGrace()
 		c.setState(connectionStateConnected)
-		transport := session.pc.SCTP().Transport().ICETransport()
-		if pair, err := transport.GetSelectedCandidatePair(); err == nil && pair != nil {
-			log.Printf("webrtc session %s selected ICE pair: %s", session.sessionID, pair)
+		if session.pc != nil && session.pc.SCTP() != nil {
+			transport := session.pc.SCTP().Transport().ICETransport()
+			if pair, err := transport.GetSelectedCandidatePair(); err == nil && pair != nil {
+				log.Printf("webrtc session %s selected ICE pair: %s", session.sessionID, pair)
+			}
 		}
-	case pion.PeerConnectionStateDisconnected, pion.PeerConnectionStateFailed:
+	case pion.PeerConnectionStateDisconnected:
+		c.setState(connectionStateReconnecting)
+		session.startDisconnectGrace(c.disconnectGrace, func() {
+			if !c.isCurrentSession(session) {
+				return
+			}
+			c.requestSessionTeardown(session, sessionTeardownRequest{
+				err:       errors.New("webrtc session did not recover before disconnect grace expired"),
+				failed:    true,
+				reconnect: true,
+			})
+		})
+	case pion.PeerConnectionStateFailed:
+		session.cancelDisconnectGrace()
 		c.requestSessionTeardown(session, sessionTeardownRequest{
-			err:    errors.New("webrtc session failed"),
-			failed: true,
+			err:       errors.New("webrtc session failed"),
+			failed:    true,
+			reconnect: true,
 		})
 	case pion.PeerConnectionStateClosed:
+		session.cancelDisconnectGrace()
 		c.requestSessionTeardown(session, sessionTeardownRequest{
-			err: errors.New("webrtc session closed"),
+			err:       errors.New("webrtc session closed"),
+			failed:    true,
+			reconnect: true,
 		})
 	}
 }
@@ -510,12 +680,22 @@ func (c *WebRTCClient) handlePeerConnectionState(session *webrtcSession, state p
 func (c *WebRTCClient) startSessionTeardownWorker(session *webrtcSession) {
 	go func() {
 		defer close(session.teardownDone)
-		request := <-session.teardownCh
+		var request sessionTeardownRequest
+		select {
+		case <-session.teardownStop:
+			return
+		case request = <-session.teardownCh:
+		}
 		if request.failed {
-			c.failSession(session)
+			wasCurrent := c.terminateSession(session, request.err, !request.reconnect)
+			if request.reconnect && wasCurrent {
+				c.setState(connectionStateReconnecting)
+				c.startReconnect(session.generation)
+			}
 			return
 		}
 		c.clearSession(session)
+		closeSession(session)
 	}()
 }
 
@@ -539,7 +719,19 @@ func (c *WebRTCClient) readSignalLoop(session *webrtcSession) {
 		var msg signalMessage
 		if err := session.conn.ReadJSON(&msg); err != nil {
 			log.Printf("webrtc session %s signal channel closed: %v", session.sessionID, err)
-			c.failSession(session)
+			session.stopSignalKeepalive()
+			// Once both control hellos have completed, WebRTC DataChannels are the
+			// live transport and signaling is no longer on the data path. A control
+			// plane restart must not destroy a healthy direct or TURN-relayed P2P
+			// session.
+			if session.controlHelloCompleted() {
+				return
+			}
+			c.requestSessionTeardown(session, sessionTeardownRequest{
+				err:       fmt.Errorf("signal channel closed before control handshake: %w", err),
+				failed:    true,
+				reconnect: true,
+			})
 			return
 		}
 
@@ -736,6 +928,13 @@ func (c *WebRTCClient) writeSignal(session *webrtcSession, msg signalMessage) er
 	if session == nil || session.conn == nil {
 		return errors.New("signal connection is not ready")
 	}
+	session.signalWriteMu.Lock()
+	defer session.signalWriteMu.Unlock()
+	if conn, ok := session.conn.(websocketSignalConn); ok {
+		if err := conn.SetWriteDeadline(time.Now().Add(signalWriteWait)); err != nil {
+			return err
+		}
+	}
 	return session.conn.WriteJSON(msg)
 }
 
@@ -766,6 +965,15 @@ func (c *WebRTCClient) currentSession() *webrtcSession {
 	return c.session
 }
 
+func (c *WebRTCClient) isCurrentSession(target *webrtcSession) bool {
+	if target == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.session == target
+}
+
 func (c *WebRTCClient) clearSession(target *webrtcSession) {
 	c.mu.Lock()
 	if c.session == target {
@@ -782,27 +990,271 @@ func (c *WebRTCClient) clearSession(target *webrtcSession) {
 }
 
 func (c *WebRTCClient) failSession(session *webrtcSession) {
-	c.setState(connectionStateFailed)
+	c.failSessionWithError(session, errors.New("webrtc session failed"))
+}
+
+func (c *WebRTCClient) failSessionWithError(session *webrtcSession, sessionErr error) {
+	c.terminateSession(session, sessionErr, true)
+}
+
+func (c *WebRTCClient) terminateSession(session *webrtcSession, sessionErr error, markFailed bool) bool {
+	if sessionErr == nil {
+		sessionErr = errors.New("webrtc session failed")
+	}
+	c.mu.Lock()
+	wasCurrent := c.session == session
+	hasAnotherCurrent := c.session != nil && !wasCurrent
+	if wasCurrent {
+		c.session = nil
+	}
+	c.mu.Unlock()
+	if markFailed && !hasAnotherCurrent && (session == nil || c.isReconnectGenerationCurrent(session.generation)) {
+		c.setState(connectionStateFailed)
+	}
 	if session != nil {
-		err := errors.New("webrtc session failed")
-		session.finish(err)
-		session.abortCatalogRequests(err)
-		session.closeTransfer(err)
-		session.closeSSH(err)
+		session.finish(sessionErr)
+		session.abortCatalogRequests(sessionErr)
+		session.closeTransfer(sessionErr)
+		session.closeSSH(sessionErr)
 	}
 	closeSession(session)
+	return wasCurrent
+}
+
+func (c *WebRTCClient) setReconnectTarget(token, nodeID string) (uint64, error) {
+	if strings.TrimSpace(nodeID) == "" {
+		return 0, errors.New("node id is required")
+	}
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	if c.closed {
+		return 0, errors.New("webrtc client is closed")
+	}
+	if c.reconnectCancel != nil {
+		c.reconnectCancel()
+		c.reconnectCancel = nil
+	}
+	c.reconnectGeneration++
+	c.reconnectToken = token
+	c.reconnectNodeID = nodeID
+	return c.reconnectGeneration, nil
+}
+
+func (c *WebRTCClient) isReconnectGenerationCurrent(generation uint64) bool {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	return !c.closed && c.reconnectGeneration == generation
+}
+
+func (c *WebRTCClient) setStateForGeneration(generation uint64, state string) bool {
+	if !c.isReconnectGenerationCurrent(generation) {
+		return false
+	}
+	c.setState(state)
+	return true
+}
+
+func (c *WebRTCClient) startReconnect(generation uint64) {
+	c.reconnectMu.Lock()
+	if c.closed || c.reconnectGeneration != generation || c.reconnectCancel != nil {
+		c.reconnectMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.reconnectCancel = cancel
+	c.reconnectRun++
+	run := c.reconnectRun
+	token := c.reconnectToken
+	nodeID := c.reconnectNodeID
+	initial := c.reconnectInitialDelay
+	maximum := c.reconnectMaximumDelay
+	attemptTimeout := c.reconnectAttemptTimeout
+	c.reconnectMu.Unlock()
+
+	go c.runReconnectLoop(ctx, generation, run, token, nodeID, initial, maximum, attemptTimeout)
+}
+
+func (c *WebRTCClient) runReconnectLoop(
+	ctx context.Context,
+	generation, run uint64,
+	token, nodeID string,
+	initial, maximum, attemptTimeout time.Duration,
+) {
+	defer c.finishReconnectRun(generation, run)
+	delay := initial
+	for {
+		if !waitForContext(ctx, delay) {
+			return
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		_, err := c.startSession(attemptCtx, token, nodeID, generation)
+		if err == nil {
+			session := c.currentSession()
+			if session == nil || session.generation != generation {
+				err = errors.New("reconnected session was superseded")
+			} else {
+				err = session.waitForControlHello(attemptCtx)
+				if err != nil {
+					c.terminateSession(session, err, false)
+				}
+			}
+		}
+		cancel()
+		if err == nil {
+			c.setState(connectionStateConnected)
+			return
+		}
+		if !c.isReconnectGenerationCurrent(generation) {
+			return
+		}
+		log.Printf("webrtc reconnect to node %s failed: %v; retrying in %s", nodeID, err, nextDuration(delay, maximum))
+		c.setState(connectionStateReconnecting)
+		delay = nextDuration(delay, maximum)
+	}
+}
+
+func (c *WebRTCClient) finishReconnectRun(generation, run uint64) {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	if c.reconnectGeneration == generation && c.reconnectRun == run {
+		c.reconnectCancel = nil
+	}
+}
+
+func waitForContext(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func nextDuration(current, maximum time.Duration) time.Duration {
+	if current <= 0 || current >= maximum || current > maximum/2 {
+		return maximum
+	}
+	return current * 2
 }
 
 func closeSession(session *webrtcSession) {
 	if session == nil {
 		return
 	}
+	session.cancelDisconnectGrace()
+	session.stopSignalKeepalive()
+	session.stopTeardownWorker()
 	if session.conn != nil {
 		_ = session.conn.Close()
 	}
 	if session.pc != nil {
 		_ = session.pc.Close()
 	}
+}
+
+func configureSignalKeepalive(conn signalConn) error {
+	ws, ok := conn.(websocketSignalConn)
+	if !ok {
+		return nil
+	}
+	if err := ws.SetReadDeadline(time.Now().Add(signalPongWait)); err != nil {
+		return err
+	}
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(signalPongWait))
+	})
+	return nil
+}
+
+func (c *WebRTCClient) startSignalKeepalive(session *webrtcSession) {
+	ws, ok := session.conn.(websocketSignalConn)
+	if !ok {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(signalPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-session.signalStop:
+				return
+			case <-ticker.C:
+				session.signalWriteMu.Lock()
+				err := ws.SetWriteDeadline(time.Now().Add(signalWriteWait))
+				if err == nil {
+					err = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(signalWriteWait))
+				}
+				session.signalWriteMu.Unlock()
+				if err != nil {
+					_ = session.conn.Close()
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (s *webrtcSession) stopSignalKeepalive() {
+	if s == nil || s.signalStop == nil {
+		return
+	}
+	s.signalStopOnce.Do(func() {
+		close(s.signalStop)
+	})
+}
+
+func (s *webrtcSession) stopTeardownWorker() {
+	if s == nil || s.teardownStop == nil {
+		return
+	}
+	s.teardownStopOnce.Do(func() {
+		close(s.teardownStop)
+	})
+}
+
+func (s *webrtcSession) startDisconnectGrace(grace time.Duration, expired func()) {
+	if expired == nil {
+		return
+	}
+	s.disconnectMu.Lock()
+	s.disconnectEpoch++
+	epoch := s.disconnectEpoch
+	if s.disconnectTimer != nil {
+		s.disconnectTimer.Stop()
+	}
+	if grace <= 0 {
+		s.disconnectTimer = nil
+		s.disconnectMu.Unlock()
+		expired()
+		return
+	}
+	s.disconnectTimer = time.AfterFunc(grace, func() {
+		s.disconnectMu.Lock()
+		if epoch != s.disconnectEpoch {
+			s.disconnectMu.Unlock()
+			return
+		}
+		s.disconnectTimer = nil
+		s.disconnectMu.Unlock()
+		expired()
+	})
+	s.disconnectMu.Unlock()
+}
+
+func (s *webrtcSession) cancelDisconnectGrace() {
+	if s == nil {
+		return
+	}
+	s.disconnectMu.Lock()
+	s.disconnectEpoch++
+	if s.disconnectTimer != nil {
+		s.disconnectTimer.Stop()
+		s.disconnectTimer = nil
+	}
+	s.disconnectMu.Unlock()
 }
 
 func decodeSignalBody(raw string, target any) error {
@@ -832,6 +1284,17 @@ func defaultSessionID(nodeID string) string {
 		nodeID = "node"
 	}
 	return fmt.Sprintf("%s-%d", nodeID, time.Now().UnixNano())
+}
+
+func newDesktopPeerID() string {
+	// A random per-process ID prevents two desktop instances, or a newly
+	// restarted instance whose old WebSocket is still draining, from replacing
+	// each other's route in the control-plane peer registry.
+	random := make([]byte, 12)
+	if _, err := rand.Read(random); err == nil {
+		return fmt.Sprintf("desktop-%x", random)
+	}
+	return fmt.Sprintf("desktop-%d", time.Now().UnixNano())
 }
 
 func (s *webrtcSession) markControlHelloSent() {

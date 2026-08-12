@@ -19,8 +19,8 @@ import (
 	"github.com/zth/p2peer/apps/shared/webrtcconfig"
 )
 
-const defaultPeerID = "desktop-app"
 const (
+	connectRequestTimeout    = 20 * time.Second
 	catalogRequestTimeout    = 10 * time.Second
 	transferRequestTimeout   = 30 * time.Minute
 	transferUpdateEventName  = "transfer:update"
@@ -66,6 +66,11 @@ type appWebRTCSession interface {
 	CancelTransfer(transferID string) error
 	StartSSHTunnel(ctx context.Context, username string, progress SSHProgress) (*SSHTunnelInfo, error)
 	StopSSHTunnel() error
+	Close() error
+}
+
+type signalPeerIDProvider interface {
+	SignalPeerID() string
 }
 
 type openFileDialogFunc func(ctx context.Context, options wailsruntime.OpenDialogOptions) (string, error)
@@ -81,6 +86,7 @@ type App struct {
 	token         string
 	webrtc        appWebRTCSession
 	webrtcFactory func() appWebRTCSession
+	peerID        string
 
 	openFileDialog openFileDialogFunc
 	saveFileDialog saveFileDialogFunc
@@ -94,6 +100,12 @@ type App struct {
 }
 
 func New(client ControlPlaneClient, opts ...AppOption) *App {
+	peerID := newDesktopPeerID()
+	if provider, ok := client.(signalPeerIDProvider); ok {
+		if provided := strings.TrimSpace(provider.SignalPeerID()); provided != "" {
+			peerID = provided
+		}
+	}
 	app := &App{
 		client:           client,
 		ctx:              context.Background(),
@@ -101,11 +113,12 @@ func New(client ControlPlaneClient, opts ...AppOption) *App {
 		saveFileDialog:   wailsruntime.SaveFileDialog,
 		eventsEmit:       wailsruntime.EventsEmit,
 		terminalLauncher: launchSSHTerminal,
+		peerID:           peerID,
 	}
 
 	if signalOpener, ok := client.(signalChannelOpener); ok {
 		app.webrtcFactory = func() appWebRTCSession {
-			return NewWebRTCClient(defaultPeerID, signalOpener)
+			return NewWebRTCClient(app.peerID, signalOpener)
 		}
 	}
 
@@ -141,7 +154,7 @@ func WithWebRTCICEServers(urls []string) AppOption {
 			return
 		}
 		a.webrtcFactory = func() appWebRTCSession {
-			return NewWebRTCClient(defaultPeerID, signalOpener, WithICEServers(urls))
+			return NewWebRTCClient(a.peerID, signalOpener, WithICEServers(urls))
 		}
 	}
 }
@@ -153,7 +166,7 @@ func WithWebRTCICEConfig(config webrtcconfig.ICEConfig) AppOption {
 			return
 		}
 		a.webrtcFactory = func() appWebRTCSession {
-			return NewWebRTCClient(defaultPeerID, signalOpener, WithICEConfig(config))
+			return NewWebRTCClient(a.peerID, signalOpener, WithICEConfig(config))
 		}
 	}
 }
@@ -194,6 +207,13 @@ func (a *App) Startup(ctx context.Context) {
 
 func (a *App) Shutdown(_ context.Context) {
 	_ = a.StopSSHTerminal()
+	a.mu.Lock()
+	session := a.webrtc
+	a.webrtc = nil
+	a.mu.Unlock()
+	if session != nil {
+		_ = session.Close()
+	}
 }
 
 func (a *App) Login(username, password string) (*LoginResult, error) {
@@ -264,11 +284,16 @@ func (a *App) ConnectNode(nodeID string) (*ConnectResult, error) {
 		return nil, errors.New("webrtc client factory returned nil")
 	}
 
-	result, err := sessionStarter.StartSession(a.context(), token, nodeID)
+	connectCtx, cancelConnect := context.WithTimeout(a.context(), connectRequestTimeout)
+	defer cancelConnect()
+	result, err := sessionStarter.StartSession(connectCtx, token, nodeID)
 	if err != nil {
 		return nil, err
 	}
 
+	// A terminal belongs to the previous session's local tunnel. Stop it before
+	// closing that session so it cannot remain attached to a dead local port.
+	_ = a.StopSSHTerminal()
 	a.setCurrentSession(sessionStarter)
 
 	items, err := a.refreshCatalogWithSession(sessionStarter)
@@ -391,8 +416,13 @@ func (a *App) currentSession() (appWebRTCSession, error) {
 
 func (a *App) setCurrentSession(session appWebRTCSession) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	previous := a.webrtc
 	a.webrtc = session
+	a.mu.Unlock()
+
+	if previous != nil && previous != session {
+		_ = previous.Close()
+	}
 }
 
 func (a *App) refreshCatalogWithSession(session WebRTCSessionStarter) ([]protocol.CatalogItem, error) {
@@ -443,8 +473,15 @@ func NewHTTPControlPlaneClient(baseURL string) *HTTPControlPlaneClient {
 			Timeout: 5 * time.Second,
 		},
 		dialer: websocket.DefaultDialer,
-		peerID: defaultPeerID,
+		peerID: newDesktopPeerID(),
 	}
+}
+
+func (c *HTTPControlPlaneClient) SignalPeerID() string {
+	if c == nil {
+		return ""
+	}
+	return c.peerID
 }
 
 func (c *HTTPControlPlaneClient) Login(ctx context.Context, username, password string) (string, error) {
