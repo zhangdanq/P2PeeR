@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/zth/p2peer/apps/homenode/internal/catalog"
 	"github.com/zth/p2peer/apps/homenode/internal/control"
 )
@@ -18,6 +19,10 @@ const (
 	defaultHeartbeatInterval     = 30 * time.Second
 	defaultControlReconnectDelay = time.Second
 	maxControlReconnectDelay     = 30 * time.Second
+	controlPongWait              = 60 * time.Second
+	controlPingInterval          = 25 * time.Second
+	controlWriteWait             = 10 * time.Second
+	signalPeerRouteTTL           = 10 * time.Minute
 )
 
 // ControlClient is the node's narrow dependency on the public control plane.
@@ -67,7 +72,12 @@ type Agent struct {
 	// candidates are gathered asynchronously after the answer is returned, so
 	// the candidate callback must retain this routing information.
 	signalPeersMu sync.RWMutex
-	signalPeers   map[string]string
+	signalPeers   map[string]signalPeerRoute
+}
+
+type signalPeerRoute struct {
+	peerID    string
+	expiresAt time.Time
 }
 
 type synchronizedSignalConn struct {
@@ -75,10 +85,46 @@ type synchronizedSignalConn struct {
 	writeMu sync.Mutex
 }
 
+type websocketSignalConn interface {
+	control.SignalConn
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+	SetPongHandler(func(string) error)
+	WriteControl(messageType int, data []byte, deadline time.Time) error
+}
+
 func (c *synchronizedSignalConn) WriteJSON(v any) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return c.SignalConn.WriteJSON(v)
+}
+
+func (c *synchronizedSignalConn) configureKeepalive() (bool, error) {
+	ws, ok := c.SignalConn.(websocketSignalConn)
+	if !ok {
+		return false, nil
+	}
+	if err := ws.SetReadDeadline(time.Now().Add(controlPongWait)); err != nil {
+		return true, err
+	}
+	ws.SetPongHandler(func(string) error {
+		return ws.SetReadDeadline(time.Now().Add(controlPongWait))
+	})
+	return true, nil
+}
+
+func (c *synchronizedSignalConn) writePing() error {
+	ws, ok := c.SignalConn.(websocketSignalConn)
+	if !ok {
+		return nil
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	deadline := time.Now().Add(controlWriteWait)
+	if err := ws.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return ws.WriteControl(websocket.PingMessage, nil, deadline)
 }
 
 type Option func(*Agent)
@@ -97,7 +143,7 @@ func New(nodeID, name, runtime, mediaRoot string, client ControlClient, opts ...
 		reconnectDelay:    defaultControlReconnectDelay,
 		maxReconnectDelay: maxControlReconnectDelay,
 		logger:            log.Default(),
-		signalPeers:       make(map[string]string),
+		signalPeers:       make(map[string]signalPeerRoute),
 	}
 
 	for _, opt := range opts {
@@ -193,30 +239,38 @@ func (a *Agent) Heartbeat(ctx context.Context) (Snapshot, error) {
 
 // Run keeps heartbeats alive until ctx is cancelled. Signaling runs in its own
 // reconnecting goroutine so a transient WebSocket failure does not stop node
-// discovery or require a service restart.
+// discovery or require a service restart. Heartbeat failures are handled the
+// same way: they are logged and retried with bounded backoff instead of
+// terminating the process and destroying otherwise healthy P2P sessions.
 func (a *Agent) Run(ctx context.Context) error {
 	if a.controlClient == nil {
 		return errors.New("control client is required")
 	}
 
-	if _, err := a.Heartbeat(ctx); err != nil {
-		return err
-	}
 	go a.runControlLoop(ctx)
 
-	ticker := time.NewTicker(a.heartbeatInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			if _, err := a.Heartbeat(ctx); err != nil {
-				return err
+	retryDelay := a.reconnectDelay
+	for ctx.Err() == nil {
+		if _, err := a.Heartbeat(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
+			a.logControlError("heartbeat failed", err)
+			if !waitForRetry(ctx, retryDelay) {
+				return nil
+			}
+			retryDelay = nextReconnectDelay(retryDelay, a.maxReconnectDelay)
+			continue
+		}
+
+		// A successful heartbeat returns the loop to the normal interval and
+		// resets the next failure to the shortest retry delay.
+		retryDelay = a.reconnectDelay
+		if !waitForRetry(ctx, a.heartbeatInterval) {
+			return nil
 		}
 	}
+	return nil
 }
 
 // runControlLoop reconnects with bounded exponential backoff. Each successful
@@ -237,6 +291,16 @@ func (a *Agent) runControlLoop(ctx context.Context) {
 
 		delay = a.reconnectDelay
 		synchronized := &synchronizedSignalConn{SignalConn: conn}
+		keepaliveEnabled, keepaliveErr := synchronized.configureKeepalive()
+		if keepaliveErr != nil {
+			a.logControlError("configure control keepalive failed", keepaliveErr)
+			_ = synchronized.Close()
+			if !waitForRetry(ctx, delay) {
+				return
+			}
+			delay = nextReconnectDelay(delay, a.maxReconnectDelay)
+			continue
+		}
 		if a.webrtcManager != nil {
 			a.webrtcManager.SetLocalICECandidateSink(func(sessionID string, candidateJSON string) {
 				peerID := a.signalPeer(sessionID)
@@ -252,13 +316,19 @@ func (a *Agent) runControlLoop(ctx context.Context) {
 
 		readDone := make(chan error, 1)
 		go func() { readDone <- a.readControlLoop(ctx, synchronized) }()
+		keepaliveCtx, stopKeepalive := context.WithCancel(ctx)
+		if keepaliveEnabled {
+			go a.runControlKeepalive(keepaliveCtx, synchronized)
+		}
 
 		select {
 		case <-ctx.Done():
+			stopKeepalive()
 			_ = synchronized.Close()
 			<-readDone
 			return
 		case err := <-readDone:
+			stopKeepalive()
 			if a.webrtcManager != nil {
 				a.webrtcManager.SetLocalICECandidateSink(nil)
 			}
@@ -273,6 +343,23 @@ func (a *Agent) runControlLoop(ctx context.Context) {
 				return
 			}
 			delay = nextReconnectDelay(delay, a.maxReconnectDelay)
+		}
+	}
+}
+
+func (a *Agent) runControlKeepalive(ctx context.Context, conn *synchronizedSignalConn) {
+	ticker := time.NewTicker(controlPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := conn.writePing(); err != nil {
+				a.logControlError("control keepalive ping failed", err)
+				_ = conn.Close()
+				return
+			}
 		}
 	}
 }
@@ -365,14 +452,25 @@ func (a *Agent) rememberSignalPeer(sessionID, peerID string) {
 		return
 	}
 	a.signalPeersMu.Lock()
-	a.signalPeers[sessionID] = peerID
+	now := time.Now()
+	for existingSessionID, route := range a.signalPeers {
+		if !route.expiresAt.After(now) {
+			delete(a.signalPeers, existingSessionID)
+		}
+	}
+	a.signalPeers[sessionID] = signalPeerRoute{peerID: peerID, expiresAt: now.Add(signalPeerRouteTTL)}
 	a.signalPeersMu.Unlock()
 }
 
 func (a *Agent) signalPeer(sessionID string) string {
-	a.signalPeersMu.RLock()
-	defer a.signalPeersMu.RUnlock()
-	return a.signalPeers[sessionID]
+	a.signalPeersMu.Lock()
+	defer a.signalPeersMu.Unlock()
+	route := a.signalPeers[sessionID]
+	if route.peerID == "" || !route.expiresAt.After(time.Now()) {
+		delete(a.signalPeers, sessionID)
+		return ""
+	}
+	return route.peerID
 }
 
 func (a *Agent) writeSignalError(conn control.SignalConn, msg control.SignalMessage, signalErr error) error {

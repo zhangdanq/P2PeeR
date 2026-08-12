@@ -138,3 +138,22 @@ func TestHub_StalePeerUnregisterKeepsReplacementRegistration(t *testing.T) {
 		t.Fatalf("forwarded peer id = %q", got.PeerID)
 	}
 }
+
+func TestHub_UnregisterRemovesCompatibilitySessionRoutes(t *testing.T) {
+	hub := NewHub()
+	nodeCh := make(chan Message, 1)
+	peerCh := make(chan Message, 1)
+	hub.RegisterNode("node-1", nodeCh)
+	hub.RegisterPeer("peer-1", peerCh)
+	if err := hub.ForwardToNode(Message{
+		Type: MessageTypeOffer, SessionID: "sess-1", NodeID: "node-1", PeerID: "peer-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-nodeCh
+
+	hub.UnregisterPeer("peer-1", peerCh)
+	if _, exists := hub.sessionPeers["sess-1"]; exists {
+		t.Fatal("peer unregister left a stale compatibility route")
+	}
+}

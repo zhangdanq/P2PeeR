@@ -3,10 +3,17 @@ package signaling
 import (
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/websocket"
 
 	"github.com/zth/p2peer/apps/controlplane/internal/session"
+)
+
+const (
+	defaultSignalPongWait     = 60 * time.Second
+	defaultSignalPingInterval = 25 * time.Second
+	defaultSignalWriteWait    = 10 * time.Second
 )
 
 type clientRole string
@@ -49,6 +56,12 @@ func (h Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(defaultSignalPongWait)); err != nil {
+		return
+	}
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(defaultSignalPongWait))
+	})
 
 	outbound := make(chan Message, 16)
 	switch role {
@@ -67,12 +80,28 @@ func (h Handler) ServeWS(w http.ResponseWriter, r *http.Request) {
 	defer close(done)
 
 	go func() {
+		ticker := time.NewTicker(defaultSignalPingInterval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-done:
 				return
 			case msg := <-outbound:
+				if err := conn.SetWriteDeadline(time.Now().Add(defaultSignalWriteWait)); err != nil {
+					_ = conn.Close()
+					return
+				}
 				if err := conn.WriteJSON(msg); err != nil {
+					_ = conn.Close()
+					return
+				}
+			case <-ticker.C:
+				deadline := time.Now().Add(defaultSignalWriteWait)
+				if err := conn.SetWriteDeadline(deadline); err != nil {
+					_ = conn.Close()
+					return
+				}
+				if err := conn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
 					_ = conn.Close()
 					return
 				}

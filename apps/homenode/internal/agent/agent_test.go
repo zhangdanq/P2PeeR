@@ -21,6 +21,7 @@ type fakeControlClient struct {
 	signalResults []signalResult
 	openCalls     int
 	heartbeatErr  error
+	heartbeatErrs []error
 	notifyRequest chan struct{}
 	notifyOpen    chan struct{}
 }
@@ -33,6 +34,14 @@ type signalResult struct {
 func (f *fakeControlClient) Heartbeat(ctx context.Context, req control.HeartbeatRequest) error {
 	f.mu.Lock()
 	f.requests = append(f.requests, req)
+	call := len(f.requests) - 1
+	heartbeatErr := f.heartbeatErr
+	if len(f.heartbeatErrs) > 0 {
+		if call >= len(f.heartbeatErrs) {
+			call = len(f.heartbeatErrs) - 1
+		}
+		heartbeatErr = f.heartbeatErrs[call]
+	}
 	f.mu.Unlock()
 
 	if f.notifyRequest != nil {
@@ -42,7 +51,7 @@ func (f *fakeControlClient) Heartbeat(ctx context.Context, req control.Heartbeat
 		}
 	}
 
-	return f.heartbeatErr
+	return heartbeatErr
 }
 
 func (f *fakeControlClient) OpenControlChannel(ctx context.Context, nodeID string) (control.SignalConn, error) {
@@ -317,12 +326,16 @@ func TestAgentRunSendsImmediateAndPeriodicHeartbeats(t *testing.T) {
 	}
 }
 
-func TestAgentRunReturnsHeartbeatError(t *testing.T) {
+func TestAgentRunRetriesHeartbeatErrorWithoutStoppingNode(t *testing.T) {
+	signalConn := newWaitingSignalConn()
 	client := &fakeControlClient{
-		signalConn:   newFakeSignalConn(),
-		heartbeatErr: errors.New("boom"),
+		signalConn:    signalConn,
+		heartbeatErrs: []error{errors.New("boom"), nil},
+		notifyRequest: make(chan struct{}, 4),
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	agent := New(
 		"node-1",
 		"home-node",
@@ -330,13 +343,31 @@ func TestAgentRunReturnsHeartbeatError(t *testing.T) {
 		"/tmp/media",
 		client,
 		WithLogger(discardLogger{}),
+		WithControlReconnectDelays(time.Millisecond, 2*time.Millisecond),
+		WithHeartbeatInterval(time.Hour),
 		WithScanner(func(string) ([]catalog.MediaItem, error) {
 			return nil, nil
 		}),
 	)
 
-	if err := agent.Run(context.Background()); err == nil {
-		t.Fatal("expected heartbeat error")
+	errCh := make(chan error, 1)
+	go func() { errCh <- agent.Run(ctx) }()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-client.notifyRequest:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for heartbeat attempt %d", i+1)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not stop after cancellation")
 	}
 }
 
@@ -496,6 +527,7 @@ func TestAgentRunWiresLocalICECandidatesToControlChannel(t *testing.T) {
 	client := &fakeControlClient{
 		signalConn:    conn,
 		notifyRequest: make(chan struct{}, 1),
+		notifyOpen:    make(chan struct{}, 1),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -524,6 +556,11 @@ func TestAgentRunWiresLocalICECandidatesToControlChannel(t *testing.T) {
 	case <-client.notifyRequest:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for initial heartbeat")
+	}
+	select {
+	case <-client.notifyOpen:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for control channel")
 	}
 
 	agent.rememberSignalPeer("sess-ice", "desktop-app")

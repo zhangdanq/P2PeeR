@@ -31,7 +31,12 @@ type Hub struct {
 	mu           sync.RWMutex
 	nodes        map[string]chan Message
 	peers        map[string]chan Message
-	sessionPeers map[string]string
+	sessionPeers map[string]sessionRoute
+}
+
+type sessionRoute struct {
+	nodeID string
+	peerID string
 }
 
 // NewHub creates empty registries. sessionPeers is a compatibility route for
@@ -40,7 +45,7 @@ func NewHub() *Hub {
 	return &Hub{
 		nodes:        map[string]chan Message{},
 		peers:        map[string]chan Message{},
-		sessionPeers: map[string]string{},
+		sessionPeers: map[string]sessionRoute{},
 	}
 }
 
@@ -72,6 +77,7 @@ func (h *Hub) UnregisterNode(nodeID string, expected ...chan Message) {
 		return
 	}
 	delete(h.nodes, nodeID)
+	h.deleteSessionRoutesLocked(func(route sessionRoute) bool { return route.nodeID == nodeID })
 }
 
 // UnregisterPeer has the same ownership check as UnregisterNode.
@@ -83,6 +89,7 @@ func (h *Hub) UnregisterPeer(peerID string, expected ...chan Message) {
 		return
 	}
 	delete(h.peers, peerID)
+	h.deleteSessionRoutesLocked(func(route sessionRoute) bool { return route.peerID == peerID })
 }
 
 // ForwardToNode records the initiating peer for an offer, then places the
@@ -91,7 +98,7 @@ func (h *Hub) UnregisterPeer(peerID string, expected ...chan Message) {
 func (h *Hub) ForwardToNode(msg Message) error {
 	if msg.Type == MessageTypeOffer && msg.SessionID != "" && msg.PeerID != "" {
 		h.mu.Lock()
-		h.sessionPeers[msg.SessionID] = msg.PeerID
+		h.sessionPeers[msg.SessionID] = sessionRoute{nodeID: msg.NodeID, peerID: msg.PeerID}
 		h.mu.Unlock()
 	}
 	return h.forward(msg.NodeID, msg, h.nodes, "node")
@@ -104,10 +111,18 @@ func (h *Hub) ForwardToPeer(msg Message) error {
 	// established by their offer so those candidates can still reach the peer.
 	if msg.PeerID == "" && msg.SessionID != "" {
 		h.mu.RLock()
-		msg.PeerID = h.sessionPeers[msg.SessionID]
+		msg.PeerID = h.sessionPeers[msg.SessionID].peerID
 		h.mu.RUnlock()
 	}
 	return h.forward(msg.PeerID, msg, h.peers, "peer")
+}
+
+func (h *Hub) deleteSessionRoutesLocked(matches func(sessionRoute) bool) {
+	for sessionID, route := range h.sessionPeers {
+		if matches(route) {
+			delete(h.sessionPeers, sessionID)
+		}
+	}
 }
 
 func (h *Hub) forward(targetID string, msg Message, registry map[string]chan Message, targetKind string) error {
